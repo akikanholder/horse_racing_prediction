@@ -151,7 +151,7 @@ _HARD_RESULT_WARNINGS = frozenset(
         RACE_RESULT_LOGIN,
     }
 )
-_SOURCE_ORDER = ("netkeiba_html", "netkeiba_js", "headless")
+_SOURCE_ORDER = ("netkeiba_html", "netkeiba_js", "nar_html", "nar_js", "headless")
 
 _PLACEHOLDERS = frozenset({"", "-", "--", "---", "**", "*", "----", "---.-"})
 _RESULT_HEADERS = {
@@ -725,10 +725,24 @@ def _yen_amounts(cell: Tag) -> list[int | None]:
 
 
 def _payout_popularities(cell: Tag) -> list[int | None]:
-    spans = cell.find_all("span")
+    """人気 labels. One span may hold several lines separated by ``br`` (NAR wide)."""
+    spans = [span for span in cell.find_all("span") if isinstance(span, Tag)]
     if not spans:
         return [_parse_popularity_label(cell.get_text())]
-    return [_parse_popularity_label(span.get_text()) for span in spans if _compact(span.get_text())]
+    labels: list[int | None] = []
+    for span in spans:
+        direct = _parse_popularity_label(span.get_text())
+        if direct is not None:
+            labels.append(direct)
+            continue
+        for br in span.find_all("br"):
+            br.replace_with("\n")
+        lines = [line.strip() for line in span.get_text("\n").splitlines() if line.strip()]
+        if len(lines) > 1:
+            labels.extend(_parse_popularity_label(line) for line in lines)
+        elif lines:
+            labels.append(_parse_popularity_label(lines[0]))
+    return labels
 
 
 def _dated_on_page(text: str) -> date | None:
@@ -1061,6 +1075,8 @@ def _result_block_warning(loaded: FallbackFetch) -> str:
         return loaded.warning or "netkeiba returned a captcha"
     if loaded.blocked_reason == "challenge":
         return loaded.warning or "netkeiba returned a challenge"
+    if loaded.blocked_reason == "http_429" or loaded.http_status == 429:
+        return loaded.warning or "race result returned 429"
     if loaded.blocked_reason == "http_403" or (
         loaded.http_status == 403 and not loaded.login_required
     ):
@@ -1412,9 +1428,9 @@ def _result_stopped(settled: SettledRaceResult) -> bool:
     ``--wait-complete`` must not open the URL again. A payout of 403円 or
     1403円 is not a refusal. Only the fetch flags are.
     """
-    if settled.blocked_reason in {"captcha", "challenge", "login", "http_403"}:
+    if settled.blocked_reason in {"captcha", "challenge", "login", "http_403", "http_429"}:
         return True
-    return bool(settled.login_required or settled.http_status in {401, 403})
+    return bool(settled.login_required or settled.http_status in {401, 403, 429})
 
 
 def _merged_flash(pages: list[FetchedBody], runner_count: int) -> bool:
@@ -1599,6 +1615,7 @@ class _SettledHeader:
     meeting_day: int | None = None
     race_number: int | None = None
     result_phase: str | None = None
+    track_condition_raw: str | None = None
 
 
 def fewer_recent_runs_warning(requested: int) -> str:
@@ -1908,6 +1925,29 @@ class NetkeibaScraper(BaseScraper):
         super().__init__(http_client)
         self._headless_render = headless_render
         self.fetch_mode = "html"
+        self._last_loaded: FallbackFetch | None = None
+        self._active_client: object | None = None
+
+    def _document_client(self) -> object:
+        """HTTP client for one page. NAR uses the browser when fetch_mode is headless."""
+        self._active_client = self.http_client
+        return self.http_client
+
+    def _document_render(self) -> Callable[[str], str] | Literal["auto", "off"]:
+        """Headless step of the fallback chain. ``off`` does not open a browser."""
+        return self._headless_render
+
+    def _fetch_site(self) -> str:
+        return "netkeiba"
+
+    def _page_encoding(self) -> str | None:
+        return "utf-8"
+
+    def _finish_settled(
+        self, settled: SettledRaceResult, header: _SettledHeader
+    ) -> SettledRaceResult:
+        """JRA payout cross-check. NAR overrides this and does not call JRA."""
+        return self._with_official_payouts(settled, header)
 
     def get_weekly_races(self) -> RaceSchedule:
         """Get this week's race schedule from netkeiba.
@@ -2212,22 +2252,23 @@ class NetkeibaScraper(BaseScraper):
         """
         fetched = tokyo_now()
         fallback = PageFallback(
-            self.http_client,
-            site="netkeiba",
-            headless_render=self._headless_render,
+            self._document_client(),
+            site=self._fetch_site(),
+            headless_render=self._document_render(),
             url_finder=same_site_status_urls,
         )
         loaded = fallback.load(
             url=f"{self.BASE_URL}/race/shutuba.html",
             params={"race_id": race_id},
             headers={**self.BROWSER_HEADERS, "Referer": f"{self.BASE_URL}/top/"},
-            encoding="utf-8",
+            encoding=self._page_encoding(),
             fetched_at=fetched,
             should_fallback=self._shutuba_needs_fallback,
             still_incomplete=lambda pages: self._shutuba_pages_incomplete(pages, race_id),
         )
+        self._last_loaded = loaded
         if loaded.status == "blocked" and not loaded.pages:
-            logger.warning("Netkeiba shutuba blocked for %s: %s", race_id, loaded.warning)
+            logger.warning("Shutuba blocked for %s: %s", race_id, loaded.warning)
             return None
         if loaded.status == "failed" or not loaded.pages:
             logger.error("Failed to fetch race card for %s", race_id)
@@ -2348,19 +2389,20 @@ class NetkeibaScraper(BaseScraper):
     def _load_settled_result(self, race_id: str, fetched: datetime) -> SettledRaceResult:
         """One fetch of the result page, including JSON and headless when short."""
         fallback = PageFallback(
-            self.http_client,
-            site="netkeiba",
-            headless_render=self._headless_render,
+            self._document_client(),
+            site=self._fetch_site(),
+            headless_render=self._document_render(),
         )
         loaded = fallback.load(
             url=f"{self.BASE_URL}/race/result.html",
             params={"race_id": race_id},
             headers={**self.BROWSER_HEADERS, "Referer": f"{self.BASE_URL}/top/"},
-            encoding="utf-8",
+            encoding=self._page_encoding(),
             fetched_at=fetched,
             should_fallback=self._result_html_needs_fallback,
             still_incomplete=lambda pages: self._result_pages_incomplete(pages, race_id, fetched),
         )
+        self._last_loaded = loaded
         if loaded.status == "blocked" and not loaded.pages:
             return self._empty_settled_result(
                 race_id,
@@ -2394,7 +2436,7 @@ class NetkeibaScraper(BaseScraper):
                 }
             )
         header = self._settled_header(BeautifulSoup(loaded.pages[0].body, "lxml"))
-        return self._with_official_payouts(settled, header)
+        return self._finish_settled(settled, header)
 
     def _fetch_race_result_page(self, race_id: str) -> BeautifulSoup:
         """Fetch the race result page with the browser UA and UTF-8."""

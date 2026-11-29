@@ -200,9 +200,9 @@ class TrackInfo(BaseModel):
         False,
         description="ログイン画面で止まったとき true。本文の文字列からは付けない",
     )
-    blocked_reason: Literal["captcha", "challenge", "login", "http_403"] | None = Field(
+    blocked_reason: Literal["captcha", "challenge", "login", "http_403", "http_429"] | None = Field(
         None,
-        description="馬場ページを止めた理由。止まっていないときは null",
+        description="馬場ページを止めた理由。429 を含む。止まっていないときは null",
     )
     warning: str | None = Field(
         None, description="取得できない理由。取れたときは null"

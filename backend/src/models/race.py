@@ -46,11 +46,12 @@ class TrackBias(BaseModel):
         "unavailable",
         description="sufficient は内外とペースの両方。thin は片方。無いときは unavailable",
     )
-    blocked_reason: Literal["captcha", "challenge", "login", "http_403"] | None = Field(
+    blocked_reason: Literal["captcha", "challenge", "login", "http_403", "http_429"] | None = Field(
         None,
         description=(
             "accessD または馬場情報の取得を止めた理由。"
-            "ラベルが別の公開 JRA ページから取れたときは null。403 本文からは作らない"
+            "ラベルが別の公開 JRA ページから取れたときは null。403 本文からは作らない。"
+            "429 はレート制限で、取り直さない"
         ),
     )
     warning: str | None = Field(
@@ -103,7 +104,9 @@ def _publication_applied(bias: TrackBias) -> bool:
 
 
 CardRunnerStatus = Literal["entered", "scratched", "excluded", "unknown"]
-PageFetchSource = Literal["jra_html", "jra_js", "netkeiba_html", "netkeiba_js", "headless"]
+PageFetchSource = Literal[
+    "jra_html", "jra_js", "netkeiba_html", "netkeiba_js", "nar_html", "nar_js", "headless"
+]
 
 
 class RaceEntry(BaseModel):
@@ -152,7 +155,10 @@ class RaceEntry(BaseModel):
     )
     source: PageFetchSource | None = Field(
         None,
-        description="この区分を得た方法。jra_html / jra_js / netkeiba_html / netkeiba_js / headless",
+        description=(
+            "この区分を得た方法。jra_html / jra_js / netkeiba_html / netkeiba_js / "
+            "nar_html / nar_js / headless"
+        ),
     )
     fetched_at: datetime | None = Field(None, description="この区分を得た時刻")
 
@@ -186,7 +192,7 @@ class Race(BaseModel):
     )
     post_time_source: str | None = Field(
         None,
-        description="発走時刻を得た方法。jra_html / netkeiba_html / headless。無ければ null",
+        description="発走時刻を得た方法。jra_html / netkeiba_html / nar_html / headless。無ければ null",
     )
     post_time_fetched_at: datetime | None = Field(None, description="発走時刻を得た時刻")
     venue: str = Field(..., description="開催場所")
@@ -205,6 +211,17 @@ class Race(BaseModel):
     track_type: str = Field(..., description="コース種別 (芝/ダート/障害)")
     direction: str | None = Field(None, description="回り (右/左/直線)")
     track_condition: str | None = Field(None, description="馬場状態 (良/稍重/重/不良)")
+    track_condition_raw: str | None = Field(
+        None,
+        description="馬場欄の印字。不 を 不良 にしたあとも残す。印字が無ければ null",
+    )
+    track_condition_source: str | None = Field(
+        None,
+        description="馬場状態を得た方法。nar_html / netkeiba_html / headless。無ければ null",
+    )
+    track_condition_fetched_at: datetime | None = Field(
+        None, description="馬場状態を得た時刻。Asia/Tokyo（+09:00）"
+    )
     weather: str | None = Field(None, description="天候")
     race_class: str | None = Field(None, description="クラス")
     race_grade: str | None = Field(None, description="グレード")
@@ -272,7 +289,7 @@ ResultRunnerStatus = Literal[
     "unknown",
 ]
 ResultPhase = Literal["provisional", "confirmed"]
-ResultSource = Literal["netkeiba_html", "netkeiba_js", "headless"]
+ResultSource = Literal["netkeiba_html", "netkeiba_js", "nar_html", "nar_js", "headless"]
 _NON_FINISH = frozenset({"scratched", "excluded", "did_not_finish", "disqualified"})
 
 
@@ -312,7 +329,7 @@ class SettledFinisher(BaseModel):
     passing_order: str | None = Field(None, description="コーナー通過順")
     source: ResultSource | None = Field(
         None,
-        description="この行を得た方法。netkeiba_html / netkeiba_js / headless",
+        description="この行を得た方法。netkeiba_html / netkeiba_js / nar_html / nar_js / headless",
     )
     fetched_at: datetime | None = Field(None, description="この行を得た時刻")
 
@@ -383,9 +400,17 @@ class SettledRaceResult(BaseModel):
     distance: int | None = Field(None, description="距離 (m)")
     track_type: str | None = Field(None, description="コース種別 (芝/ダート/障害)")
     track_condition: str | None = Field(None, description="馬場状態 (良/稍重/重/不良)")
+    track_condition_raw: str | None = Field(
+        None,
+        description="馬場欄の印字。不 を 不良 にしたあとも残す。印字が無ければ null",
+    )
     weather: str | None = Field(None, description="天候")
     race_class: str | None = Field(
-        None, description="クラス。結果ページに印字されたときだけ。レース名からは作らない"
+        None,
+        description=(
+            "クラス。結果ページに印字されたときだけ。レース名からは作らない。"
+            "地方の C1、C2、B2B3、選抜、OP は印字のまま"
+        ),
     )
     entry_count: int | None = Field(None, description="ページの N頭。印字が無ければ null")
     fetched_at: datetime = Field(
@@ -403,17 +428,18 @@ class SettledRaceResult(BaseModel):
         False,
         description="ログイン画面で止まったとき true。払戻の文面からは付けない",
     )
-    blocked_reason: Literal["captcha", "challenge", "login", "http_403"] | None = Field(
+    blocked_reason: Literal["captcha", "challenge", "login", "http_403", "http_429"] | None = Field(
         None,
         description=(
-            "取得を止めた理由。captcha / challenge / login / http_403。"
-            "止まっていないときは null。http_status は実レスポンスのときだけ"
+            "取得を止めた理由。captcha / challenge / login / http_403 / http_429。"
+            "止まっていないときは null。http_status は実レスポンスのときだけ。"
+            "429 は取り直さない"
         ),
     )
     source: str | None = Field(
         None,
         description=(
-            "着順を得た方法。netkeiba_html / netkeiba_js / headless。"
+            "着順を得た方法。netkeiba_html / netkeiba_js / nar_html / nar_js / headless。"
             "混ざるときは netkeiba_html+netkeiba_js のように足す"
         ),
     )

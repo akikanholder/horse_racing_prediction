@@ -27,7 +27,7 @@ PAGE_LOGIN = "requires login"
 PAGE_CAPTCHA = "returned a captcha"
 PAGE_CHALLENGE = "returned a challenge"
 
-BlockedReason = Literal["captcha", "challenge", "login", "http_403"]
+BlockedReason = Literal["captcha", "challenge", "login", "http_403", "http_429"]
 
 _JSON_URL = re.compile(
     r"""(?:url|URL)\s*:\s*['"]([^'"]+)['"]""",
@@ -436,6 +436,8 @@ def render_headless(url: str) -> str:
                 page.set_extra_http_headers(fresh)
             response = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             status = response.status if response is not None else None
+            if status == 429:
+                raise AccessBlocked(429, "returned 429", reason="http_429")
             if status in {401, 403}:
                 raise AccessBlocked(
                     status,
@@ -678,6 +680,9 @@ class PageFallback:
             body = getter(url, params=params, headers=headers, encoding=encoding)
         except Exception as exc:
             status = _status_code(exc)
+            if status == 429:
+                # A rate limit stops this site. Do not retry and do not open headless.
+                raise AccessBlocked(429, "returned 429", reason="http_429") from exc
             if status in {401, 403}:
                 message = PAGE_FORBIDDEN if status == 403 else PAGE_LOGIN
                 reason: BlockedReason = "http_403" if status == 403 else "login"
@@ -718,7 +723,7 @@ def blocked_fetch(
             reason = "http_403"
         elif blocked.status == 401:
             reason = "login"
-    http_status = blocked.status if blocked.status in {401, 403} else None
+    http_status = blocked.status if blocked.status in {401, 403, 429} else None
     if reason in {"captcha", "challenge"}:
         http_status = None
     return FallbackFetch(
@@ -738,6 +743,8 @@ def _blocked_warning(site: str, reason: BlockedReason | None) -> str:
         return f"{site} returned a challenge"
     if reason == "http_403":
         return f"{site} returned 403"
+    if reason == "http_429":
+        return f"{site} returned 429"
     return f"{site} requires login"
 
 

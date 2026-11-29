@@ -37,6 +37,7 @@ class HTTPClient:
         min_request_interval: float = 1.0,
         timeout: float = 30.0,
         headers: dict[str, str] | None = None,
+        retry_statuses: tuple[int, ...] | None = None,
     ):
         """Initialize HTTP client.
 
@@ -51,6 +52,10 @@ class HTTPClient:
         self.backoff_factor = backoff_factor
         self.min_request_interval = min_request_interval
         self.timeout = timeout
+        # 429 is a rate limit. Do not retry it. 5xx still may be retried.
+        self.retry_statuses = (
+            retry_statuses if retry_statuses is not None else (500, 502, 503, 504)
+        )
         self._extra_headers = dict(headers or {})
         self._last_request_time: float = 0
         self._session: requests.Session | None = None
@@ -70,7 +75,7 @@ class HTTPClient:
             retry_strategy = Retry(
                 total=self.max_retries,
                 backoff_factor=self.backoff_factor,
-                status_forcelist=[429, 500, 502, 503, 504],
+                status_forcelist=list(self.retry_statuses),
                 allowed_methods=["GET", "HEAD", "OPTIONS", "POST"],
             )
             adapter = HTTPAdapter(max_retries=retry_strategy)

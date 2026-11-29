@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 
 from backend.models.course import Course, CourseCondition, WeeklyVenueSchedule
 from backend.models.historical import HistoricalBatch, HistoricalExport
@@ -37,8 +37,10 @@ from backend.models.training import TRAINING_FETCH_FAILED, unavailable_training
 from backend.scrapers.day_of_bias import DayOfBiasClient, fetch_failed_publication
 from backend.scrapers.jra_headless import close_shared
 from backend.scrapers.jra_scraper import JRAScraper
+from backend.scrapers.nar_scraper import NarScraper
 from backend.scrapers.netkeiba_odds_scraper import NetkeibaOddsScraper
 from backend.scrapers.netkeiba_scraper import NetkeibaScraper
+from backend.scrapers.race_ids import parse_race_id as parse_meeting_race_id
 from backend.scrapers.runner_status import (
     JRA_ODDS_FETCH_FAILED,
     POST_POSITIONS_MISSING,
@@ -74,6 +76,7 @@ class RaceService:
         self.fetch_mode = fetch_mode
         self._jra_scraper: JRAScraper | None = None
         self._netkeiba_scraper: NetkeibaScraper | None = None
+        self._nar_scraper: NarScraper | None = None
         self._odds_scraper: NetkeibaOddsScraper | None = None
         self._training_scraper: TrainingScraper | None = None
         self._day_of_bias: DayOfBiasClient | None = None
@@ -92,6 +95,14 @@ class RaceService:
             self._netkeiba_scraper = NetkeibaScraper()
             self._netkeiba_scraper.fetch_mode = self.fetch_mode
         return self._netkeiba_scraper
+
+    @property
+    def nar_scraper(self) -> NarScraper:
+        """南関 cards and results. Created only when a NAR id is requested."""
+        if self._nar_scraper is None:
+            mode = self.fetch_mode if self.fetch_mode in {"html", "headless", "auto"} else "html"
+            self._nar_scraper = NarScraper(fetch_mode=mode)  # type: ignore[arg-type]
+        return self._nar_scraper
 
     @property
     def odds_scraper(self) -> NetkeibaOddsScraper:
@@ -193,9 +204,13 @@ class RaceService:
         fetch_mode: str | None = None,
         expect_date: date | None = None,
         expect_venue: str | None = None,
+        circuit: str | None = None,
     ) -> RaceCard | None:
         """Get race card with all entries."""
         with self._using(fetch_mode):
+            if _uses_nar(race_id, circuit):
+                card = self.nar_scraper.get_race_card(race_id)
+                return _stamp_nar_expectation(card, expect_date, expect_venue)
             card = self._race_card(race_id)
         if card is None:
             return None
@@ -291,9 +306,21 @@ class RaceService:
         now: Callable[[], datetime] | None = None,
         expect_date: date | None = None,
         expect_venue: str | None = None,
+        circuit: str | None = None,
     ) -> SettledRaceResult:
         """Settled finish order and payouts for one race."""
         with self._using(fetch_mode):
+            if _uses_nar(race_id, circuit):
+                settled = self.nar_scraper.get_settled_race_result(
+                    race_id,
+                    wait_complete=wait_complete,
+                    retry_interval=retry_interval,
+                    max_wait=max_wait,
+                    sleeper=sleeper,
+                    clock=clock,
+                    now=now,
+                )
+                return _stamp_nar_expectation(settled, expect_date, expect_venue)
             settled = self._settled_race_result(
                 race_id,
                 wait_complete=wait_complete,
@@ -950,6 +977,9 @@ class RaceService:
         if self._netkeiba_scraper:
             self._netkeiba_scraper.close()
             self._netkeiba_scraper = None
+        if self._nar_scraper:
+            self._nar_scraper.close()
+            self._nar_scraper = None
         if self._odds_scraper:
             self._odds_scraper.close()
             self._odds_scraper = None
@@ -965,11 +995,14 @@ class RaceService:
         previous = self.fetch_mode
         previous_jra = getattr(self._jra_scraper, "fetch_mode", None)
         previous_nk = getattr(self._netkeiba_scraper, "fetch_mode", None)
+        previous_nar = getattr(self._nar_scraper, "fetch_mode", None)
         self.fetch_mode = chosen
         if self._jra_scraper is not None and hasattr(self._jra_scraper, "fetch_mode"):
             self._jra_scraper.fetch_mode = chosen  # type: ignore[assignment]
         if self._netkeiba_scraper is not None and hasattr(self._netkeiba_scraper, "fetch_mode"):
             self._netkeiba_scraper.fetch_mode = chosen
+        if self._nar_scraper is not None and hasattr(self._nar_scraper, "fetch_mode"):
+            self._nar_scraper.fetch_mode = chosen  # type: ignore[assignment]
         try:
             yield
         finally:
@@ -978,6 +1011,8 @@ class RaceService:
                 self._jra_scraper.fetch_mode = previous_jra  # type: ignore[assignment]
             if previous_nk is not None and hasattr(self._netkeiba_scraper, "fetch_mode"):
                 self._netkeiba_scraper.fetch_mode = previous_nk
+            if previous_nar is not None and hasattr(self._nar_scraper, "fetch_mode"):
+                self._nar_scraper.fetch_mode = previous_nar  # type: ignore[assignment]
 
     def __enter__(self):
         """Context manager entry."""
@@ -1158,6 +1193,39 @@ def _drop_warning(warning: str | None, text: str) -> str | None:
     return "; ".join(parts) or None
 
 
+def _uses_nar(race_id: str, circuit: str | None) -> bool:
+    """True when this request should stay on nar.netkeiba.com and skip JRA."""
+    if circuit == "jra":
+        return False
+    if circuit == "nar":
+        return True
+    return parse_meeting_race_id(race_id).kind == "nar"
+
+
+def _stamp_nar_expectation(model: Any, expect_date: date | None, expect_venue: str | None) -> Any:
+    """Compare an optional caller date and venue. Do not open the JRA race list."""
+    if model is None or not hasattr(model, "model_copy"):
+        return model
+    actual_date = getattr(model, "race_date", None)
+    actual_venue = getattr(model, "venue", None)
+    race = getattr(model, "race", None)
+    if race is not None:
+        if actual_date is None:
+            actual_date = getattr(race, "race_date", None)
+        if actual_venue is None:
+            actual_venue = getattr(race, "venue", None)
+    notes: list[str] = []
+    if expect_date is not None and actual_date is not None and actual_date != expect_date:
+        notes.append(f"date requested={expect_date.isoformat()} page={actual_date.isoformat()}")
+    if expect_venue and actual_venue and actual_venue != "不明" and actual_venue != expect_venue:
+        notes.append(f"venue requested={expect_venue} page={actual_venue}")
+    if not notes:
+        return model
+    current = getattr(model, "warning", None)
+    note = "race id does not match the request: " + "; ".join(notes)
+    return model.model_copy(update={"warning": join_warnings(current, note)})  # type: ignore[attr-defined, no-any-return]
+
+
 def _race_id_note(
     netkeiba: object,
     race_id: str,
@@ -1171,7 +1239,7 @@ def _race_id_note(
 
     if meeting is None and not venue:
         if parse_race_id(race_id).kind is None:
-            return "race id was not a netkeiba or JRA id"
+            return "race id was not a netkeiba, NAR, or JRA id"
         return None
     if not isinstance(netkeiba, NetkeibaScraper):
         return None
