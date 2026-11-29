@@ -180,7 +180,7 @@ class RaceIdService:
         if meeting is None and not venue:
             parsed = parse_race_id(race_id)
             if parsed.kind is None:
-                return "race id was not a netkeiba or JRA id"
+                return "race id was not a netkeiba, NAR, or JRA id"
             return None
         if meeting is None:
             return "race id check needs a date"

@@ -1,9 +1,10 @@
-"""netkeiba and JRA race ids.
+"""netkeiba, NAR, and JRA race ids.
 
 A netkeiba id is year + venue + kai + day + race. The kai and the day come
-from that day's race list, not from the calendar date. A project id is
+from that day's race list, not from the calendar date. A NAR id on
+nar.netkeiba.com is year + venue + MMDD + race. A project id is
 ``YYYYMMDD`` + venue code + race number. Digits are not turned into a date
-when the id is the netkeiba form.
+when the id is the JRA netkeiba form.
 """
 
 from __future__ import annotations
@@ -25,6 +26,37 @@ VENUE_CODES: dict[str, str] = {
 }
 VENUE_BY_NAME = {name: code for code, name in VENUE_CODES.items()}
 
+# nar.netkeiba.com race_id venue codes for the four 南関 tracks.
+# Confirmed 2026-11-29 from https://nar.netkeiba.com/racecourse/racecourse_list.html
+# (jyo_cd on each 競馬場 link). 川崎 45 is also the code in race_id 202645111011
+# and in kaisai_id=2026451110 on the 2026-11-10 race list, both labeled 川崎.
+# These are not JRA codes. JRA parsing still requires 01-10 and kai 1-6.
+NAR_VENUE_CODES: dict[str, str] = {
+    "42": "浦和",
+    "43": "船橋",
+    "44": "大井",
+    "45": "川崎",
+}
+NAR_VENUE_BY_NAME = {name: code for code, name in NAR_VENUE_CODES.items()}
+
+# Other local tracks on the same racecourse list (jyo_cd). Phase 1 does not
+# fetch them. Recognizing the id stops it falling through to the JRA path.
+OTHER_NAR_VENUE_CODES: dict[str, str] = {
+    "30": "門別",
+    "35": "盛岡",
+    "36": "水沢",
+    "46": "金沢",
+    "47": "笠松",
+    "48": "名古屋",
+    "50": "園田",
+    "51": "姫路",
+    "54": "高知",
+    "55": "佐賀",
+    "65": "帯広",
+}
+UNSUPPORTED_NAR_VENUE = "unsupported NAR venue"
+NAR_COMMAND_UNSUPPORTED = "NAR race id is not supported by this command"
+
 
 @dataclass(frozen=True)
 class ParsedRaceId:
@@ -40,8 +72,57 @@ class ParsedRaceId:
     race_date: date | None
 
 
+def _nar_calendar(body: str) -> tuple[date, int] | None:
+    """MMDD and race number from a NAR-shaped id. An invalid date is null."""
+    race_number = int(body[10:12])
+    if not 1 <= race_number <= 12:
+        return None
+    try:
+        meeting = date(int(body[:4]), int(body[6:8]), int(body[8:10]))
+    except ValueError:
+        return None
+    return meeting, race_number
+
+
+def _nar_race_id(body: str) -> ParsedRaceId | None:
+    """year + NAR venue + MMDD + race. The middle digits are a calendar date, not 回次."""
+    code = body[4:6]
+    venues = NAR_VENUE_CODES if code in NAR_VENUE_CODES else OTHER_NAR_VENUE_CODES
+    if code not in venues:
+        return None
+    parsed = _nar_calendar(body)
+    if parsed is None:
+        return None
+    meeting, race_number = parsed
+    kind = "nar" if code in NAR_VENUE_CODES else "nar_unsupported"
+    return ParsedRaceId(
+        kind=kind,
+        year=meeting.year,
+        venue_code=code,
+        venue=venues[code],
+        kai=None,
+        day_number=None,
+        race_number=race_number,
+        race_date=meeting,
+    )
+
+
+def jra_only_command_block(race_id: str) -> str | None:
+    """Warning when a NAR id must not be sent down a JRA-only command. No fetch."""
+    kind = parse_race_id(race_id).kind
+    if kind == "nar_unsupported":
+        return UNSUPPORTED_NAR_VENUE
+    if kind == "nar":
+        return NAR_COMMAND_UNSUPPORTED
+    return None
+
+
 def parse_race_id(race_id: str) -> ParsedRaceId:
-    """Read a 12-digit netkeiba id, or a project id. Anything else is empty."""
+    """Read a 12-digit netkeiba id, a NAR id, or a project id. Anything else is empty.
+
+    JRA netkeiba ids stay year + venue + kai + day + race, and kai is still 1-6.
+    A NAR id is year + venue + MMDD + race. 川崎の「9回」は id に入っていない。
+    """
     empty = ParsedRaceId(None, None, None, None, None, None, None, None)
     if len(race_id) < 12 or not race_id[:12].isdigit():
         return empty
@@ -67,6 +148,9 @@ def parse_race_id(race_id: str) -> ParsedRaceId:
             race_number=race_number,
             race_date=None,
         )
+    nar = _nar_race_id(body)
+    if nar is not None:
+        return nar
     try:
         meeting = date(int(body[:4]), int(body[4:6]), int(body[6:8]))
     except ValueError:
@@ -109,7 +193,7 @@ def page_mismatch_warning(
     """
     parsed = parse_race_id(race_id)
     if parsed.kind is None:
-        return "race id was not a netkeiba or JRA id"
+        return "race id was not a netkeiba, NAR, or JRA id"
     parts: list[str] = []
     if venue and venue != "不明" and parsed.venue and venue != parsed.venue:
         parts.append(f"venue id={parsed.venue} page={venue}")
@@ -120,6 +204,10 @@ def page_mismatch_warning(
             parts.append(f"kai id={parsed.kai} page={round_number}")
         if day_number is not None and parsed.day_number is not None and day_number != parsed.day_number:
             parts.append(f"day id={parsed.day_number} page={day_number}")
+    elif parsed.kind in {"nar", "nar_unsupported"}:
+        # 回次 is not in the id. 川崎「9回」 is not a mismatch.
+        if race_date is not None and parsed.race_date is not None and race_date != parsed.race_date:
+            parts.append(f"date id={parsed.race_date.isoformat()} page={race_date.isoformat()}")
     elif race_date is not None and parsed.race_date is not None and race_date != parsed.race_date:
         parts.append(f"date id={parsed.race_date.isoformat()} page={race_date.isoformat()}")
     if not parts:

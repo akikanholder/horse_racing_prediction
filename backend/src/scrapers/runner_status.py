@@ -122,10 +122,22 @@ def is_withheld_token(text: str) -> bool:
 
 def as_page_source(value: str) -> PageFetchSource:
     """Keep a fallback source token. Anything else is treated as HTML."""
-    if value in {"jra_html", "jra_js", "netkeiba_html", "netkeiba_js", "headless"}:
+    if value in {
+        "jra_html",
+        "jra_js",
+        "netkeiba_html",
+        "netkeiba_js",
+        "nar_html",
+        "nar_js",
+        "headless",
+    }:
         return value  # type: ignore[return-value]
     if value.endswith("_js"):
+        if value.startswith("nar"):
+            return "nar_js"
         return "netkeiba_js" if value.startswith("netkeiba") else "jra_js"
+    if value.startswith("nar"):
+        return "nar_html"
     if value == "headless":
         return "headless"
     if value.startswith("jra"):

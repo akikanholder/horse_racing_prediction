@@ -17,6 +17,7 @@ from backend.models.race import RacePayout, SettledFinisher, SettledRaceResult, 
 from backend.models.race_trends import RaceTrendReport, TrendBucket
 from backend.models.running_style import RunningStyle
 from backend.models.training import Training
+from backend.scrapers.race_ids import NAR_VENUE_BY_NAME, jra_only_command_block, parse_race_id
 from backend.scrapers.runner_status import join_warnings
 from backend.scrapers.track_freshness import parse_race_day, require_finite_seconds
 from backend.services.prediction_report import (
@@ -80,12 +81,68 @@ def _jra_fetch_flags() -> argparse.ArgumentParser:
         choices=["html", "headless", "auto"],
         default="html",
         help=(
-            "JRA公式の取得。html は現行のHTTP。headless はブラウザ。"
-            "auto はブラウザがあれば使い、無ければ HTTP。"
-            "403・ログイン・captcha は HTTP に戻さない"
+            "JRA公式と南関（nar.netkeiba.com）の取得。"
+            "html は HTTP。headless はブラウザ。auto は HTML のあと JSON、同一サイト、ヘッドレス。"
+            "403・429・ログイン・captcha は取り直さない"
         ),
     )
     return flags
+
+
+def _track_stopped(results: dict[str, Any]) -> None:
+    """Exit 1 when every returned track was refused. A live fallback stays 0."""
+    refused = {"captcha", "challenge", "login", "http_403", "http_429"}
+
+    def stopped(info: Any) -> bool:
+        return getattr(info, "blocked_reason", None) in refused or getattr(info, "http_status", None) in {
+            401,
+            403,
+            429,
+        }
+
+    if results and all(stopped(info) for info in results.values()):
+        _exit_if_blocked(next(iter(results.values())))
+
+
+def _exit_if_blocked(model: Any) -> None:
+    """A refused page is an error. A missing race stays exit 0."""
+    reason = getattr(model, "blocked_reason", None)
+    status = getattr(model, "http_status", None)
+    warning = getattr(model, "warning", None) or ""
+    if reason in {"captcha", "challenge", "login", "http_403", "http_429"} or status in {
+        401,
+        403,
+        429,
+    }:
+        sys.exit(1)
+    if warning == "unsupported NAR venue" or getattr(model, "reason", None) in {
+        "unsupported NAR venue",
+        "NAR race id is not supported by this command",
+    }:
+        sys.exit(1)
+
+
+def _refuse_jra_only(race_id: str | None) -> None:
+    """NAR ids do not go through odds, history, or training."""
+    if not race_id:
+        return
+    note = jra_only_command_block(race_id)
+    if note:
+        print(note, file=sys.stderr)
+        sys.exit(1)
+
+
+def _add_circuit(parser: argparse.ArgumentParser) -> None:
+    """``auto`` reads a NAR race_id as 南関. ``nar`` forces that host. ``jra`` keeps the JRA path."""
+    parser.add_argument(
+        "--circuit",
+        choices=["auto", "jra", "nar"],
+        default="auto",
+        help=(
+            "auto は race_id が南関（年+場+月日+R）なら nar.netkeiba.com。"
+            "nar はそのホスト。jra は今までの中央競馬。403・429・captcha は取り直さない"
+        ),
+    )
 
 
 def _add_id_check(parser: argparse.ArgumentParser) -> None:
@@ -203,8 +260,12 @@ def cmd_race_card(args):
             card_kwargs["expect_date"] = meeting
         if venue:
             card_kwargs["expect_venue"] = venue
+        circuit = getattr(args, "circuit", None)
+        if circuit in {"nar", "jra"}:
+            card_kwargs["circuit"] = circuit
         race_card = _stamp_date_warning(
-            service.get_race_card(args.race_id, **card_kwargs), date_note
+            service.get_race_card(args.race_id, **card_kwargs),
+            date_note,
         )
         if not race_card:
             print(
@@ -216,6 +277,7 @@ def cmd_race_card(args):
             return
         if args.json:
             print_json(race_card)
+            _exit_if_blocked(race_card)
             return
 
         print(f"\n=== 出馬表: {race_card.race.race_name} ===")
@@ -243,10 +305,12 @@ def cmd_race_card(args):
             )
         if race_card.warning:
             print(f"警告: {race_card.warning}")
+        _exit_if_blocked(race_card)
 
 
 def cmd_horse(args):
     """Get horse information."""
+    _refuse_jra_only(args.horse_id)
     with _open_service(RaceService, args) as service:
         horse = service.get_horse_info(args.horse_id)
         if not horse:
@@ -476,8 +540,43 @@ def _moisture_text(moisture) -> str:
     return f"ゴール前 {goal} / 4コーナー {corner} ({moisture.source}, {moisture.fetched_at})"
 
 
+def _track_is_nar(args: Any) -> bool:
+    circuit = getattr(args, "circuit", "auto") or "auto"
+    if circuit == "jra":
+        return False
+    if circuit == "nar":
+        return True
+    race_id = getattr(args, "race_id", None)
+    if race_id and parse_race_id(race_id).kind == "nar":
+        return True
+    return getattr(args, "venue", None) in NAR_VENUE_BY_NAME
+
+
 def cmd_track(args):
     """Get detailed track (baba) information."""
+    race_id = getattr(args, "race_id", None)
+    if race_id and parse_race_id(race_id).kind == "nar_unsupported":
+        print("unsupported NAR venue", file=sys.stderr)
+        sys.exit(1)
+    if _track_is_nar(args):
+        with _open_service(RaceService, args) as service:
+            info = service.nar_scraper.track_for_race(getattr(args, "race_id", None) or "")
+        results = {"nar": info}
+        if args.json:
+            print_json(results)
+            _exit_if_blocked(info)
+            return
+        print("\n=== 馬場情報（南関） ===")
+        place = info.racecourse or "不明"
+        course = info.dirt or info.turf
+        going = course.condition.value if course is not None else "不明"
+        print(f"[nar] {place} 天候: {info.weather.value} 馬場: {going}")
+        if info.post_time:
+            print(f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})")
+        if info.warning:
+            print(f"  警告: {info.warning}")
+        _exit_if_blocked(info)
+        return
     with _open_service(TrackInfoService, args) as service:
         kwargs = {}
         if getattr(args, "wait_fresh", False):
@@ -495,6 +594,7 @@ def cmd_track(args):
 
     if args.json:
         print_json(results)
+        _track_stopped(results)
         return
 
     print("\n=== 馬場情報 ===")
@@ -531,10 +631,12 @@ def cmd_track(args):
             moisture = _moisture_text(info.dirt.moisture)
             if moisture:
                 print(f"  ダート含水率: {moisture}")
+    _track_stopped(results)
 
 
 def cmd_final_odds(args):
     """Final wide, umaren, and sanrenpuku odds for a past race."""
+    _refuse_jra_only(args.race_id)
     meeting, venue, date_note = _expect_meeting(args)
     final_kwargs: dict[str, object] = {}
     if meeting is not None:
@@ -598,6 +700,7 @@ def _format_final_quote(quote: OddsQuote) -> str:
 
 def cmd_odds(args):
     """Get win, wide, umaren, and sanrenpuku odds quotes."""
+    _refuse_jra_only(args.race_id)
     with _open_service(RaceService, args) as service:
         meeting, venue, date_note = _expect_meeting(args)
         odds_kwargs: dict[str, object] = {}
@@ -753,15 +856,20 @@ def cmd_result(args):
     if venue:
         kwargs["expect_venue"] = venue
     with _open_service(RaceService, args) as service:
+        circuit = getattr(args, "circuit", None)
+        if circuit in {"nar", "jra"}:
+            kwargs["circuit"] = circuit
         settled = _stamp_date_warning(
             service.get_settled_race_result(args.race_id, **kwargs), date_note
         )
 
     if args.json:
         print_json(settled)
+        _exit_if_blocked(settled)
         return
 
     _print_settled_result(settled)
+    _exit_if_blocked(settled)
 
 
 def _print_settled_result(settled: SettledRaceResult) -> None:
@@ -843,6 +951,7 @@ def _format_payout(payout: RacePayout) -> str:
 
 def cmd_history(args):
     """Past flat races: final odds, payouts, and the full finish order."""
+    _refuse_jra_only(args.race_id)
     if not args.race_id and not args.date and not args.date_from:
         print("race_id か --date か --from を指定してください")
         sys.exit(1)
@@ -1149,11 +1258,11 @@ def _meeting_span(args) -> tuple[date, date]:
 
 def _odds_fetch_blocked(settled: SettledRaceResult) -> bool:
     """A refused result page stops the rest of the export. A 403 in the body does not."""
-    if settled.http_status in {401, 403}:
+    if settled.http_status in {401, 403, 429}:
         return True
     if settled.login_required:
         return True
-    return settled.blocked_reason in {"captcha", "challenge", "login", "http_403"}
+    return settled.blocked_reason in {"captcha", "challenge", "login", "http_403", "http_429"}
 
 
 def _fetch_final_win_odds(args, race_ids: list[str]) -> FinalWinOdds:
@@ -1326,9 +1435,12 @@ def main():
             "外回り・使用コース・芝の傷み・オッズからは作らず、無いときは null。"
             "各馬の status は entered / scratched（取消）/ excluded（除外）/ unknown。"
             "status_label はページの文字のまま。JRA を優先し、無ければ netkeiba。"
+            "南関の race_id（例: 202645111011）は nar.netkeiba.com。"
+            "accessD と JRA の当日バイアスは使わない。馬場の不 は 不良、印字は track_condition_raw。"
         ),
     )
-    card_parser.add_argument("race_id", help="レースID")
+    card_parser.add_argument("race_id", help="レースID。南関は年+場コード+月日+R")
+    _add_circuit(card_parser)
     card_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
     _add_id_check(card_parser)
     card_parser.set_defaults(func=cmd_race_card)
@@ -1363,7 +1475,14 @@ def main():
     venues_parser.set_defaults(func=cmd_venues)
 
     track_parser = subparsers.add_parser("track", help="馬場情報を取得", parents=[jra_flags])
-    track_parser.add_argument("--venue", "-V", help="競馬場名 (例: 中山)")
+    track_parser.add_argument("--venue", "-V", help="競馬場名 (例: 中山)。南関は --race-id")
+    track_parser.add_argument(
+        "--race-id",
+        dest="race_id",
+        default=None,
+        help="南関の race_id。馬場はレース見出し（馬場:不 など）から読む",
+    )
+    _add_circuit(track_parser)
     track_parser.add_argument("--date", help="日付 YYYYMMDD (netkeiba)")
     track_parser.add_argument(
         "--merge", action="store_true", help="JRAとnetkeibaのデータを統合する"
@@ -1396,9 +1515,12 @@ def main():
             "確定した1レースの全頭の着順と払戻。マーク×着順の事後ログ用。"
             "取消・除外・中止・失格は rank を null のまま status で区別する。"
             "cli horse の近走成績ではなく、レース前の期待値の入力に混ぜない。"
+            "南関は nar.netkeiba.com の結果。JRA の払戻突き合わせはしない。"
+            "枠連・枠単・馬単・3連単は表が同じ形ならそのまま載せる。"
         ),
     )
-    result_parser.add_argument("race_id", help="レースID")
+    result_parser.add_argument("race_id", help="レースID。南関は年+場コード+月日+R")
+    _add_circuit(result_parser)
     result_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
     result_parser.add_argument(
         "--wait-complete",

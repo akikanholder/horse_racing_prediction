@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime
 
+import pytest
 import requests
 from fastapi.testclient import TestClient
 
@@ -300,7 +301,9 @@ def test_service_and_cli_emit_trackinfo_json_when_both_sources_fail(capsys, monk
     assert "函館" not in json.dumps(payload, ensure_ascii=False)
 
     monkeypatch.setattr("backend.cli.TrackInfoService", lambda: service)
-    cmd_track(argparse.Namespace(venue="東京", date=None, merge=False, json=True))
+    with pytest.raises(SystemExit) as caught:
+        cmd_track(argparse.Namespace(venue="東京", date=None, merge=False, json=True))
+    assert caught.value.code == 1
     stdout = capsys.readouterr().out
     assert not stdout.lstrip().startswith("=")
     parsed = json.loads(stdout)

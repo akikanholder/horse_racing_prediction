@@ -351,9 +351,9 @@ def track_blocked(info: TrackInfo) -> bool:
     fetch. A warning that only mentions 403, such as a reading note, is not
     a block.
     """
-    if info.blocked_reason in {"captcha", "challenge", "login", "http_403"}:
+    if info.blocked_reason in {"captcha", "challenge", "login", "http_403", "http_429"}:
         return True
-    return bool(info.login_required or info.http_status in {401, 403})
+    return bool(info.login_required or info.http_status in {401, 403, 429})
 
 
 def needs_fresh_wait(

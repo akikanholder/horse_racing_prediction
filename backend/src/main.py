@@ -597,6 +597,11 @@ async def get_race_horses(race_id: str):
     """
     if not race_service:
         raise HTTPException(status_code=503, detail="Service not initialized")
+    from backend.scrapers.race_ids import jra_only_command_block
+
+    blocked = jra_only_command_block(race_id)
+    if blocked:
+        raise HTTPException(status_code=400, detail=blocked)
 
     try:
         horses = race_service.get_horses_for_race(race_id)
@@ -670,6 +675,11 @@ async def get_horse(horse_id: str):
     """
     if not race_service:
         raise HTTPException(status_code=503, detail="Service not initialized")
+    from backend.scrapers.race_ids import jra_only_command_block
+
+    blocked = jra_only_command_block(horse_id)
+    if blocked:
+        raise HTTPException(status_code=400, detail=blocked)
 
     try:
         horse = race_service.get_horse_info(horse_id)

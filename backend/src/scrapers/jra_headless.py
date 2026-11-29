@@ -75,6 +75,8 @@ def _with_query(url: str, params: dict[str, str] | None) -> str:
 
 
 def _denied(status: int | None, body: str) -> AccessBlocked | None:
+    if status == 429:
+        return AccessBlocked(429, "returned 429", reason="http_429")
     if status in {401, 403}:
         message = PAGE_FORBIDDEN if status == 403 else PAGE_LOGIN
         reason = "http_403" if status == 403 else "login"
@@ -125,7 +127,7 @@ class HeadlessSession:
         """POST the public form fields. JRA access pages send ``cname``."""
         del headers, encoding
         fields = data or {}
-        return self._run(lambda page: self._submit(page, url, fields))
+        return self._run(lambda page: self._submit(page, url, fields), jra_post=True)
 
     def _browser_or_raise(self) -> Any:
         if self._browser is not None:
@@ -147,7 +149,7 @@ class HeadlessSession:
         if elapsed < self.min_interval:
             time.sleep(self.min_interval - elapsed)
 
-    def _run(self, navigate: Callable[[Any], None]) -> str:
+    def _run(self, navigate: Callable[[Any], None], *, jra_post: bool = False) -> str:
         browser = self._browser_or_raise()
         self._pause()
         page = browser.new_page()
@@ -164,7 +166,7 @@ class HeadlessSession:
         blocked = _denied(status if isinstance(status, int) else None, body)
         if blocked is not None:
             raise blocked
-        if "パラメータエラー" in body:
+        if jra_post and "パラメータエラー" in body:
             logger.warning("JRA rejected the cname. The error page is not parsed into prices.")
         return body
 
@@ -207,7 +209,7 @@ class HeadlessSession:
         response = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         page._last_response = response
         status = response.status if response is not None else None
-        if status not in {401, 403}:
+        if status not in {401, 403, 429}:
             await_page_ready(page, url)
 
     @staticmethod
@@ -298,13 +300,13 @@ class HeadlessTransport:
                 self._note(HEADLESS_UNAVAILABLE)
             return self._inner_call(method, url, **kwargs)
         except Exception as exc:
-            logger.warning("Headless JRA fetch failed for %s: %s", url, exc)
+            logger.warning("Headless fetch failed for %s: %s", url, exc)
             self.used_headless = False
             if self._mode() == "headless":
                 self._note(HEADLESS_RENDER_FAILED)
             return self._inner_call(method, url, **kwargs)
         if not isinstance(body, str):
-            raise TypeError("Headless JRA fetch did not return text")
+            raise TypeError("Headless fetch did not return text")
         self.used_headless = True
         return body
 
