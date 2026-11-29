@@ -191,6 +191,8 @@ _SETTLED_HEADERS = {
     "上がり": "last_3f",
     "上り": "last_3f",
     "コーナー通過順": "passing_order",
+    "馬体重(増減)": "horse_weight",
+    "馬体重": "horse_weight",
 }
 _PAYOUT_BET_TYPES = ("単勝", "複勝", "枠連", "馬連", "ワイド", "馬単", "3連複", "3連単")
 _PAYOUT_ALIASES = {"三連複": "3連複", "三連単": "3連単"}
@@ -598,11 +600,55 @@ def _parse_impost(text: str) -> float | None:
 
 
 def _parse_horse_weight(text: str) -> tuple[int | None, int | None]:
-    compact = _compact(text)
+    compact = _compact(text).replace("（", "(").replace("）", ")")
     match = re.fullmatch(r"(\d+)\(([+-]?\d+)\)", compact)
     if not match:
         return None, None
     return int(match.group(1)), int(match.group(2))
+
+
+def _settled_horse_weight(text: str | None) -> tuple[int | None, int | None, str | None]:
+    """馬体重 cell. A blank stays null. A printed value keeps the raw text."""
+    if text is None:
+        return None, None, None
+    raw = _compact(text).replace("（", "(").replace("）", ")")
+    if not raw or raw in _PLACEHOLDERS:
+        return None, None, None
+    weight, diff = _parse_horse_weight(raw)
+    if weight is not None:
+        return weight, diff, raw
+    bare = re.fullmatch(r"(\d+)", raw)
+    if bare:
+        return int(bare.group(1)), None, raw
+    return None, None, raw
+
+
+def _horse_weight_warning(results: list[SettledFinisher]) -> str | None:
+    """Warn when a horse that ran has a blank or unreadable 馬体重. Scratches stay quiet."""
+    if not any(row.horse_weight is not None or row.horse_weight_raw for row in results):
+        return None
+    missing: list[str] = []
+    unreadable: list[str] = []
+    quiet = {"scratched", "excluded", "did_not_finish", "disqualified"}
+    for row in results:
+        if row.status in quiet:
+            continue
+        if row.horse_weight is not None:
+            continue
+        label = str(row.horse_number) if row.horse_number is not None else (row.horse_name or "?")
+        if row.horse_weight_raw:
+            unreadable.append(f"{label} {row.horse_weight_raw}")
+        else:
+            missing.append(label)
+    notes = [
+        note
+        for note in (
+            "horse weight was not on the result row: " + "、".join(missing) if missing else None,
+            "horse weight was not a number: " + "、".join(unreadable) if unreadable else None,
+        )
+        if note
+    ]
+    return "; ".join(notes) or None
 
 
 def _parse_trainer(text: str) -> tuple[str | None, str | None]:
@@ -1617,6 +1663,7 @@ class _SettledHeader:
     result_phase: str | None = None
     track_condition_raw: str | None = None
     race_class_raw: str | None = None
+    race_grade: str | None = None
 
 
 def fewer_recent_runs_warning(requested: int) -> str:
@@ -2674,6 +2721,9 @@ class NetkeibaScraper(BaseScraper):
         rank, status, status_label, demoted = _finish_status(_cell_text(cols, columns, "rank"))
         if row is not None and "降着" in row.get_text():
             demoted = True
+        horse_weight, horse_weight_diff, horse_weight_raw = _settled_horse_weight(
+            _cell_text(cols, columns, "horse_weight") if "horse_weight" in columns else None
+        )
         return SettledFinisher(
             rank=rank,
             status=_as_status(status),
@@ -2691,6 +2741,9 @@ class NetkeibaScraper(BaseScraper):
             popularity=_optional_int(_cell_text(cols, columns, "popularity")),
             odds=_optional_float(_cell_text(cols, columns, "odds")),
             passing_order=_optional_text(_cell_text(cols, columns, "passing_order")),
+            horse_weight=horse_weight,
+            horse_weight_diff=horse_weight_diff,
+            horse_weight_raw=horse_weight_raw,
             source=_as_source(source),
             fetched_at=fetched_at,
         )
@@ -2959,6 +3012,8 @@ class NetkeibaScraper(BaseScraper):
             track_condition=header.track_condition,
             weather=header.weather,
             race_class=header.race_class,
+            race_class_raw=header.race_class_raw,
+            race_grade=header.race_grade,
             entry_count=header.entry_count,
             fetched_at=fetched_at,
             source=_race_source(results, payouts),
@@ -2968,7 +3023,7 @@ class NetkeibaScraper(BaseScraper):
             payouts=payouts,
             refunds=refunds,
             payout_note=payout_note,
-            warning=_join_warnings(incomplete, phase_warning),
+            warning=_join_warnings(incomplete, phase_warning, _horse_weight_warning(results)),
         )
 
     def _with_official_payouts(

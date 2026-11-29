@@ -44,9 +44,14 @@ NAR_CARD_FETCH_FAILED = "nar race card fetch failed"
 NAR_TRACK_NEEDS_RACE = "NAR track condition needs a race_id"
 NAR_NO_CUSHION = "NAR race header does not publish cushion or moisture"
 NAR_GOING_ABSENT = "馬場 was not on the NAR race header"
-# A class token inside a longer span such as 「サラ系一般 B3」 or 「B3(一)」.
+# Class token inside a longer span. Notes and a trailing division stay on the token:
+# 「C3(一)(二)」, 「C1 選抜」, 「C2三」. The span text itself is race_class_raw.
 _NAR_CLASS_TOKEN = re.compile(
-    r"(?:[ABC][1-4]){1,4}(?:[（(][^）)]{1,8}[）)])?|選抜|オープン|新馬|未勝利|OP"
+    r"(?:[ABC][1-4]){1,4}"
+    r"(?:[（(][^）)]{1,8}[）)])*"
+    r"(?:[ \u3000]*選抜)?"
+    r"(?:[一二三四五六七八九十]+)?"
+    r"|選抜|オープン|新馬|未勝利|OP"
 )
 _DIRECTION = re.compile(r"[（(]\s*(右|左|直線)\s*[）)]")
 
@@ -249,6 +254,7 @@ class NarScraper(NetkeibaScraper):
 
     def _settled_header(self, soup: BeautifulSoup) -> _SettledHeader:
         label, raw_class = nar_class_fields(soup)
+        grade = nar_grade_icon(soup)
         header = super()._settled_header(soup)
         raw, normalized = going_from_soup(soup)
         if normalized is not None:
@@ -257,6 +263,7 @@ class NarScraper(NetkeibaScraper):
         if label:
             header.race_class = label
         header.race_class_raw = raw_class
+        header.race_grade = grade
         return header
 
     def _settled_race_name(self, soup: BeautifulSoup) -> str | None:
@@ -296,6 +303,8 @@ class NarScraper(NetkeibaScraper):
             update["race_class"] = header.race_class
         if header.race_class_raw:
             update["race_class_raw"] = header.race_class_raw
+        if header.race_grade:
+            update["race_grade"] = header.race_grade
         if header.race_name:
             update["race_name"] = header.race_name
         if note:

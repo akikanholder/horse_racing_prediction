@@ -89,6 +89,21 @@ def _jra_fetch_flags() -> argparse.ArgumentParser:
     return flags
 
 
+def _track_stopped(results: dict[str, Any]) -> None:
+    """Exit 1 when every returned track was refused. A live fallback stays 0."""
+    refused = {"captcha", "challenge", "login", "http_403", "http_429"}
+
+    def stopped(info: Any) -> bool:
+        return getattr(info, "blocked_reason", None) in refused or getattr(info, "http_status", None) in {
+            401,
+            403,
+            429,
+        }
+
+    if results and all(stopped(info) for info in results.values()):
+        _exit_if_blocked(next(iter(results.values())))
+
+
 def _exit_if_blocked(model: Any) -> None:
     """A refused page is an error. A missing race stays exit 0."""
     reason = getattr(model, "blocked_reason", None)
@@ -549,6 +564,7 @@ def cmd_track(args):
         results = {"nar": info}
         if args.json:
             print_json(results)
+            _exit_if_blocked(info)
             return
         print("\n=== 馬場情報（南関） ===")
         place = info.racecourse or "不明"
@@ -559,6 +575,7 @@ def cmd_track(args):
             print(f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})")
         if info.warning:
             print(f"  警告: {info.warning}")
+        _exit_if_blocked(info)
         return
     with _open_service(TrackInfoService, args) as service:
         kwargs = {}
@@ -577,6 +594,7 @@ def cmd_track(args):
 
     if args.json:
         print_json(results)
+        _track_stopped(results)
         return
 
     print("\n=== 馬場情報 ===")
@@ -613,6 +631,7 @@ def cmd_track(args):
             moisture = _moisture_text(info.dirt.moisture)
             if moisture:
                 print(f"  ダート含水率: {moisture}")
+    _track_stopped(results)
 
 
 def cmd_final_odds(args):

@@ -132,7 +132,7 @@ python -m backend.cli card 202645111011 --circuit nar --fetch-mode html --json
 
 `--circuit` は `auto`（既定）、`jra`、`nar`。`auto` は上の形の id を南関とみなす。`jra` は今までの中央の経路。`track` は `--race-id` が南関のとき、または `--circuit nar` のとき、キー `nar` の `TrackInfo`。場名だけ（`--venue 川崎`）で race_id が無いときは取りにいかず、warning `NAR track condition needs a race_id`。
 
-出馬表は `https://nar.netkeiba.com/race/shutuba.html?race_id=`。結果は `https://nar.netkeiba.com/race/result.html?race_id=`。馬場はレース見出しの `馬場:`（例: `馬場:不`）。`track_condition` は 良/稍重/重/不良。`不` は `不良`。印字は `track_condition_raw`。`source` は `nar_html`（ブラウザが文書を返したときは `headless`）。`fetched_at` と馬場の `track_condition_fetched_at` は `+09:00`。夜の発走（川崎11R の `20:15発走`）は `20:15+09:00`。日付は見出しの開催日で、発走が 20時を超えても翌日にしない。クラス記号は欄から取る。`サラ系一般 B3` なら `race_class` は `B3`、`race_class_raw` は欄の全文。`(一)` は記号に付ける。`C1`、`C2`、`C3`、`B2B3`、`選抜`、`OP`、`新馬` も同じ。レース名からは作らない。結果のレース名は `div.RaceName`。南関以外の地方場（門別 30、園田 50 など）は `unsupported NAR venue` で取りにいかない。オッズ、過去走、調教、馬の近走に南関 id を渡すと `NAR race id is not supported by this command`。403 と 429 は `Retry-After` があっても再試行せず、止まった出馬表は `blocked_reason` と `http_status` を付けて CLI は終了コード 1。
+出馬表は `https://nar.netkeiba.com/race/shutuba.html?race_id=`。結果は `https://nar.netkeiba.com/race/result.html?race_id=`。馬場はレース見出しの `馬場:`（例: `馬場:不`）。`track_condition` は 良/稍重/重/不良。`不` は `不良`。印字は `track_condition_raw`。`source` は `nar_html`（ブラウザが文書を返したときは `headless`）。`fetched_at` と馬場の `track_condition_fetched_at` は `+09:00`。夜の発走（川崎11R の `20:15発走`）は `20:15+09:00`。日付は見出しの開催日で、発走が 20時を超えても翌日にしない。クラス記号は欄から取る。`サラ系一般 B3` なら `race_class` は `B3`、`race_class_raw` は欄の全文。記号の後ろの注記は全部残す。`C3(一)(二)`、`C1 選抜`、`C2三`、`B2B3`、`選抜`、`OP`、`新馬`。レース名からは作らない。グレード印（`OP`、`Jpn1`）は出馬表も結果も `race_grade`。結果のレース名は `div.RaceName`。結果の `馬体重` は `horse_weight`、増減は `horse_weight_diff`、印字は `horse_weight_raw`。空欄と取消は null。数字にならない印字は null と `horse weight was not a number`。南関以外の地方場（門別 30、園田 50 など）は `unsupported NAR venue` で取りにいかない。オッズ、過去走、調教、馬の近走に南関 id を渡すと `NAR race id is not supported by this command`。403 と 429 は `Retry-After` があっても再試行せず、止まった出馬表・結果・馬場は `blocked_reason` と `http_status` を付けて CLI は終了コード 1。馬場は返したソースが全部止まったときだけ 1。
 
 払戻は単勝、複勝、ワイド、馬連、3連複。表が同じ `Payout_Detail_Table` なら枠連、枠単、馬単、3連単も載せる。金額が無い行は作らない。JRA の accessD、当日の内外・ペース、公式払戻の突き合わせは南関ではしない。`track_bias` の内外とペースは null。warning は `day-of inside/outside and pace bias are not published for NAR`。クッション値と含水率は見出しに無いので null。warning は `NAR race header does not publish cushion or moisture`。
 
@@ -292,7 +292,8 @@ python -m backend.cli result 202605030811 --json
 | `race_id` | レースID | 必須 |
 | `race_name` / `race_date` / `venue` | ページの見出しと `kaisai_date`。日付はレースIDの桁からは作らない | 無いとき null |
 | `distance` / `track_type` / `track_condition` / `weather` | 結果ページに書いてあるときだけ | 無いとき null。`稍` は `稍重` |
-| `race_class` | `RaceData02` のクラスの span（`オープン`、`未勝利`、`1勝クラス` など） | 印字が無ければ null。レース名からは作らない |
+| `race_class` | `RaceData02` のクラスの span（`オープン`、`未勝利`、`1勝クラス` など）。南関はクラス記号。注記は全部残す（`C3(一)(二)`、`C1 選抜`、`C2三`） | 印字が無ければ null。レース名からは作らない。欄の全文は `race_class_raw` |
+| `race_grade` | 見出しのグレード印（`OP`、`Jpn1`） | 印が無ければ null |
 | `entry_count` | ページの `N頭` | 印字が無ければ null |
 | `fetched_at` | 取得時刻。呼び出し側が渡さないときは Asia/Tokyo のオフセット付き（`+09:00`） | 必須 |
 | `http_status` | 結果ページか公式払戻の取得が HTTP 401 / 403 で止まったときのステータス | 実レスポンス以外は null。払戻金の「403円」、captcha、チャレンジ画面では付けない |
@@ -333,6 +334,7 @@ python -m backend.cli result 202605030811 --json
 | `status_label` | ページに印字された区分のまま（`取消`、`除外`、`中止`、`競走中止`、`失格`） | 入着は null |
 | `demoted` | その行に `降着` と印字があるとき true。着順は公式の順位のまま | 印字が無ければ false。ページ末尾の「降着・失格のルール」は対象外 |
 | `bracket_number` から `passing_order` | 従来どおり。`last_3f` は後3F | 空セルから数値は作らない |
+| `horse_weight` / `horse_weight_diff` | 結果表の馬体重と増減。`480(+4)` は 480 と +4。増減の無い数字は体重だけ | 空欄、取消、読めない印字は null。印字は `horse_weight_raw`。数字にならないセルは `horse weight was not a number` |
 | `source` | その行を得た方法。`netkeiba_html` / `netkeiba_js` / `headless` | 失敗時 null |
 | `fetched_at` | その行を得た時刻 | 失敗時 null |
 

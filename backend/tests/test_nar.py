@@ -174,8 +174,21 @@ def test_kawasaki_card_keeps_night_post_bad_going_and_raw_class():
     assert card.warning is None or "accessD" not in card.warning
 
 
-def test_nar_class_token_is_taken_from_the_breed_span():
-    html = """
+@pytest.mark.parametrize(
+    ("raw", "token"),
+    [
+        ("サラ系一般 B3", "B3"),
+        ("サラ系一般 B3(一)", "B3(一)"),
+        ("サラ系一般 C3(一)(二)", "C3(一)(二)"),
+        ("C1 選抜", "C1 選抜"),
+        ("サラ系 C2三", "C2三"),
+        ("サラ系 B2B3", "B2B3"),
+        ("選抜", "選抜"),
+        ("新馬", "新馬"),
+    ],
+)
+def test_class_token_keeps_notes_and_the_raw_span(raw: str, token: str):
+    html = f"""
     <html><head><title>テスト 出馬表 | 2026年11月10日 川崎1R</title></head><body>
       <div class="RaceList_Item02"><div class="RaceName">テスト</div></div>
       <div class="RaceData02"><span>9回</span><span>川崎</span><span>2日目</span>
@@ -184,26 +197,71 @@ def test_nar_class_token_is_taken_from_the_breed_span():
         <span class="Item04">/ 馬場:稍</span></div>
     </body></html>
     """
-    cases = {
-        "サラ系一般 C1": "C1",
-        "サラ系一般 C2": "C2",
-        "サラ系一般 C3": "C3",
-        "サラ系 B2B3": "B2B3",
-        "選抜": "選抜",
-        "サラ系一般 B3(一)": "B3(一)",
-        "新馬": "新馬",
-    }
-    for raw, token in cases.items():
-        scraper, _client = _scraper(
-            {f"{NarScraper.BASE_URL}/race/shutuba.html": html.format(raw=raw)}
-        )
-        card = scraper.get_race_card("202645111001")
-        assert card is not None
-        assert card.race.race_class == token
-        assert card.race.race_class_raw == raw
-        assert card.race.track_condition == "稍重"
-        assert card.race.track_condition_raw == "稍"
-        assert card.race.race_class not in {"未勝利", "1勝クラス", "オープン"}
+    scraper, _client = _scraper({f"{NarScraper.BASE_URL}/race/shutuba.html": html})
+    card = scraper.get_race_card("202645111001")
+    assert card is not None
+    assert card.race.race_class == token
+    assert card.race.race_class_raw == raw
+    settled_html = html.replace("出馬表", "結果・払戻")
+    settled_html = settled_html.replace(
+        "</body>",
+        """
+        <table id="All_Result_Table" summary="全着順" class="RaceTable01 Table_Show_All">
+          <tr><th>着順</th><th>枠</th><th>馬番</th><th>馬名</th><th>馬体重<br/><small>(増減)</small></th></tr>
+          <tr><td>1</td><td>1</td><td>1</td><td>テストホース</td><td>480<small>(+4)</small></td></tr>
+          <tr><td>取消</td><td>2</td><td>2</td><td>取消馬</td><td></td></tr>
+          <tr><td>2</td><td>3</td><td>3</td><td>計不馬</td><td>計不</td></tr>
+        </table>
+        </body>
+        """,
+    )
+    result_scraper, _pages = _scraper({f"{NarScraper.BASE_URL}/race/result.html": settled_html})
+    if raw == "サラ系一般 B3":
+        settled = result_scraper.get_settled_race_result("202645111001")
+        assert settled.race_class == "B3"
+        assert settled.race_class_raw == raw
+        by_number = {row.horse_number: row for row in settled.results}
+        assert by_number[1].horse_weight == 480
+        assert by_number[1].horse_weight_diff == 4
+        assert by_number[1].horse_weight_raw == "480(+4)"
+        assert by_number[2].horse_weight is None
+        assert by_number[2].horse_weight_diff is None
+        assert by_number[2].horse_weight_raw is None
+        assert by_number[2].status == "scratched"
+        assert by_number[3].horse_weight is None
+        assert by_number[3].horse_weight_raw == "計不"
+        assert settled.warning is not None
+        assert "horse weight was not a number: 3 計不" in settled.warning
+        assert "horse weight was not on the result row" not in settled.warning
+
+
+def test_result_keeps_jpn_grade():
+    html = """
+    <html><head><title>JBCスプリント 結果・払戻 | 2026年11月03日 大井11R</title></head><body>
+      <div class="RaceList_Item02">
+        <div class="RaceName">JBCスプリント
+          <span class="Icon_GradeType">Jpn1</span>
+        </div>
+        <div class="RaceData02"><span>大井</span><span>サラ系</span><span>12頭</span></div>
+        <div class="RaceData01">15:40発走 / <span>ダ1200m</span> / 天候:晴 <span>馬場:良</span></div>
+      </div>
+      <table id="All_Result_Table" summary="全着順" class="RaceTable01 Table_Show_All">
+        <tr><th>着順</th><th>枠</th><th>馬番</th><th>馬名</th></tr>
+        <tr><td>1</td><td>1</td><td>1</td><td>グレード馬</td></tr>
+      </table>
+    </body></html>
+    """
+    scraper, _client = _scraper({f"{NarScraper.BASE_URL}/race/result.html": html})
+    settled = scraper.get_settled_race_result("202644110311")
+    assert settled.race_grade == "Jpn1"
+    assert settled.race_name is not None
+    assert "JBCスプリント" in settled.race_name
+    card_scraper, _pages = _scraper(
+        {f"{NarScraper.BASE_URL}/race/shutuba.html": html.replace("結果・払戻", "出馬表")}
+    )
+    card = card_scraper.get_race_card("202644110311")
+    assert card is not None
+    assert card.race.race_grade == "Jpn1"
 
 
 def test_kawasaki_result_payouts_skip_jra():
@@ -218,8 +276,13 @@ def test_kawasaki_result_payouts_skip_jra():
     assert settled.track_condition_raw == "不"
     assert settled.race_class == "OP"
     assert settled.race_class_raw == "OP"
+    assert settled.race_grade == "OP"
     assert settled.race_name is not None
     assert "富士見オープン" in settled.race_name
+    assert settled.results[0].horse_weight == 521
+    assert settled.results[0].horse_weight_diff == 4
+    assert settled.results[0].horse_weight_raw == "521(+4)"
+    assert settled.warning is None or "horse weight" not in settled.warning
     assert settled.complete is True
     assert settled.result_phase == "confirmed"
     assert settled.source == "nar_html"
@@ -501,6 +564,23 @@ def test_unsupported_nar_venue_is_not_fetched():
     assert odds.status == "unavailable"
     assert odds.reason == "NAR race id is not supported by this command"
     assert odds.quotes == []
+
+
+def test_cli_blocked_track_exits_nonzero(monkeypatch, capsys):
+    client = _Pages({}, error=_http_error(429))
+
+    class _Fixed(NarScraper):
+        def __init__(self, fetch_mode: str = "html"):
+            super().__init__(http_client=client, headless_render="off", fetch_mode="html")  # type: ignore[arg-type]
+
+    monkeypatch.setattr("backend.services.race_service.NarScraper", _Fixed)
+    monkeypatch.setattr(sys, "argv", ["backend.cli", "track", "--race-id", KAWASAKI, "--json"])
+    with pytest.raises(SystemExit) as caught:
+        cli_main()
+    assert caught.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["nar"]["blocked_reason"] == "http_429"
+    assert payload["nar"]["http_status"] == 429
 
 
 def test_cli_blocked_card_exits_nonzero(monkeypatch, capsys):

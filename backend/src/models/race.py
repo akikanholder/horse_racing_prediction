@@ -342,6 +342,13 @@ class SettledFinisher(BaseModel):
     popularity: int | None = Field(None, description="単勝人気")
     odds: float | None = Field(None, description="単勝オッズ")
     passing_order: str | None = Field(None, description="コーナー通過順")
+    horse_weight: int | None = Field(None, description="馬体重 (kg)。印字が無い、または読めないときは null")
+    horse_weight_diff: int | None = Field(
+        None, description="馬体重の増減 (kg)。印字が無いときは null。0 は増減なし"
+    )
+    horse_weight_raw: str | None = Field(
+        None, description="馬体重欄の印字。480(+4) のように残す。空欄は null"
+    )
     source: ResultSource | None = Field(
         None,
         description="この行を得た方法。netkeiba_html / netkeiba_js / nar_html / nar_js / headless",
@@ -430,6 +437,10 @@ class SettledRaceResult(BaseModel):
     race_class_raw: str | None = Field(
         None,
         description="クラス欄の印字。サラ系一般 B3 の全文。記号だけならその文字",
+    )
+    race_grade: str | None = Field(
+        None,
+        description="グレード印字。OP、Jpn1 など。出馬表と同じ見出しの印。無ければ null",
     )
     entry_count: int | None = Field(None, description="ページの N頭。印字が無ければ null")
     fetched_at: datetime = Field(
