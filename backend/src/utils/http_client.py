@@ -14,6 +14,10 @@ from backend.utils.text_encoding import decode_page_bytes
 
 logger = logging.getLogger(__name__)
 
+# 401, 403, and 429 are refusals. urllib3 2 retries 429 when Retry-After is set
+# even if 429 is absent from status_forcelist. Never put these on the retry list.
+_NEVER_RETRY_STATUS = frozenset({401, 403, 429})
+
 
 class HTTPClient:
     """HTTP client with retry logic and rate limiting."""
@@ -53,9 +57,8 @@ class HTTPClient:
         self.min_request_interval = min_request_interval
         self.timeout = timeout
         # 429 is a rate limit. Do not retry it. 5xx still may be retried.
-        self.retry_statuses = (
-            retry_statuses if retry_statuses is not None else (500, 502, 503, 504)
-        )
+        requested = retry_statuses if retry_statuses is not None else (500, 502, 503, 504)
+        self.retry_statuses = tuple(code for code in requested if code not in _NEVER_RETRY_STATUS)
         self._extra_headers = dict(headers or {})
         self._last_request_time: float = 0
         self._session: requests.Session | None = None
@@ -77,6 +80,7 @@ class HTTPClient:
                 backoff_factor=self.backoff_factor,
                 status_forcelist=list(self.retry_statuses),
                 allowed_methods=["GET", "HEAD", "OPTIONS", "POST"],
+                respect_retry_after_header=False,
             )
             adapter = HTTPAdapter(max_retries=retry_strategy)
             self._session.mount("http://", adapter)
@@ -134,13 +138,14 @@ class HTTPClient:
             )
             response.raise_for_status()
 
-            self._last_request_time = time.time()
             self._remember_response(response)
             return _text_from_response(response, encoding)
 
         except requests.RequestException as e:
             logger.error(f"Request failed for {url}: {e}")
             raise
+        finally:
+            self._last_request_time = time.time()
 
     def post(
         self,
@@ -175,13 +180,14 @@ class HTTPClient:
             )
             response.raise_for_status()
 
-            self._last_request_time = time.time()
             self._remember_response(response)
             return _text_from_response(response, encoding)
 
         except requests.RequestException as e:
             logger.error(f"Request failed for {url}: {e}")
             raise
+        finally:
+            self._last_request_time = time.time()
 
     def _remember_response(self, response: requests.Response) -> None:
         """Keep the headers of the last response. A cache HIT is sticky until cleared."""
@@ -285,7 +291,7 @@ class AsyncHTTPClient:
 
             except httpx.HTTPError as e:
                 status = getattr(getattr(e, "response", None), "status_code", None)
-                if status in {401, 403} or attempt == self.max_retries:
+                if status in {401, 403, 429} or attempt == self.max_retries:
                     logger.error(f"Async request failed for {url}: {e}")
                     raise
                 wait_time = self.backoff_factor * (2**attempt)

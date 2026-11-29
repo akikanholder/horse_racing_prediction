@@ -40,7 +40,13 @@ from backend.scrapers.jra_scraper import JRAScraper
 from backend.scrapers.nar_scraper import NarScraper
 from backend.scrapers.netkeiba_odds_scraper import NetkeibaOddsScraper
 from backend.scrapers.netkeiba_scraper import NetkeibaScraper
-from backend.scrapers.race_ids import parse_race_id as parse_meeting_race_id
+from backend.scrapers.race_ids import (
+    UNSUPPORTED_NAR_VENUE,
+    jra_only_command_block,
+)
+from backend.scrapers.race_ids import (
+    parse_race_id as parse_meeting_race_id,
+)
 from backend.scrapers.runner_status import (
     JRA_ODDS_FETCH_FAILED,
     POST_POSITIONS_MISSING,
@@ -208,6 +214,8 @@ class RaceService:
     ) -> RaceCard | None:
         """Get race card with all entries."""
         with self._using(fetch_mode):
+            if parse_meeting_race_id(race_id).kind == "nar_unsupported":
+                return _unsupported_nar_card(race_id)
             if _uses_nar(race_id, circuit):
                 card = self.nar_scraper.get_race_card(race_id)
                 return _stamp_nar_expectation(card, expect_date, expect_venue)
@@ -310,6 +318,8 @@ class RaceService:
     ) -> SettledRaceResult:
         """Settled finish order and payouts for one race."""
         with self._using(fetch_mode):
+            if parse_meeting_race_id(race_id).kind == "nar_unsupported":
+                return _unsupported_nar_result(race_id)
             if _uses_nar(race_id, circuit):
                 settled = self.nar_scraper.get_settled_race_result(
                     race_id,
@@ -408,6 +418,8 @@ class RaceService:
         are kept only when the page says 確定オッズ or the page is post-race.
         Live odds are not copied.
         """
+        if race_id and (note := jra_only_command_block(race_id)):
+            return _nar_history_block(note)
         mode = fetch_mode if fetch_mode in {"html", "headless", "auto"} else self.fetch_mode
         with HistoricalService(delay_seconds=delay_seconds, fetch_mode=mode) as service:
             return service.get(
@@ -492,6 +504,8 @@ class RaceService:
         ``html`` does not open a browser. ``headless`` and ``auto`` may.
         A 403 or a login wall stops the page chain.
         """
+        if note := jra_only_command_block(race_id):
+            return _nar_final_odds_block(race_id, note)
         chosen = fetch_mode if fetch_mode in {"html", "headless", "auto"} else self.fetch_mode
         mode = cast(Literal["html", "headless", "auto"], chosen)
         headless: Literal["auto", "off"] = "off" if mode == "html" else "auto"
@@ -512,6 +526,8 @@ class RaceService:
         expect_venue: str | None = None,
     ) -> RaceOdds:
         """Get win, wide, umaren, and sanrenpuku odds quotes for EV."""
+        if note := jra_only_command_block(race_id):
+            return _nar_odds_block(race_id, note, prefer)
         with self._using(fetch_mode):
             snapshot = self._race_odds(race_id, bet_types, prefer)
         return self._annotate_race_id(
@@ -636,6 +652,7 @@ class RaceService:
         speedkeiba article when the horse name is on it. When keibabook login
         succeeds, ``/db/uma/{umacd}/crireki`` is used if a search row or profile
         page links that umacd and prints the same birth date. A miss stays null.
+        A NAR race id is not a horse id and is not fetched.
 
         Args:
             horse_id: Horse ID
@@ -643,6 +660,8 @@ class RaceService:
         Returns:
             Horse information or None
         """
+        if jra_only_command_block(horse_id):
+            return None
         try:
             horse = self.netkeiba_scraper.get_horse_info(horse_id)
         except Exception as e:
@@ -684,6 +703,8 @@ class RaceService:
         Returns:
             List of horses with basic info
         """
+        if jra_only_command_block(race_id):
+            return []
         horses = []
 
         try:
@@ -1191,6 +1212,82 @@ def _drop_warning(warning: str | None, text: str) -> str | None:
         return None
     parts = [part for part in warning.split("; ") if part != text]
     return "; ".join(parts) or None
+
+
+def _unsupported_nar_card(race_id: str) -> RaceCard:
+    """A 南関-shaped id for a track this phase does not fetch. No network."""
+    parsed = parse_meeting_race_id(race_id)
+    return RaceCard(
+        race=Race(
+            race_id=race_id,
+            race_name="",
+            race_number=parsed.race_number or 1,
+            race_date=parsed.race_date or date(1970, 1, 1),
+            venue=parsed.venue or "不明",
+            venue_code=parsed.venue_code,
+            distance=0,
+            track_type="不明",
+        ),
+        entries=[],
+        warning=UNSUPPORTED_NAR_VENUE,
+    )
+
+
+def _unsupported_nar_result(race_id: str) -> SettledRaceResult:
+    from backend.utils.date_utils import tokyo_now
+
+    parsed = parse_meeting_race_id(race_id)
+    return SettledRaceResult(
+        race_id=race_id,
+        race_date=parsed.race_date,
+        venue=parsed.venue,
+        fetched_at=tokyo_now(),
+        complete=False,
+        results=[],
+        payouts=[],
+        warning=UNSUPPORTED_NAR_VENUE,
+    )
+
+
+def _nar_odds_block(race_id: str, note: str, prefer: str) -> RaceOdds:
+    from backend.utils.date_utils import tokyo_now
+
+    preference: OddsPrefer = "yoso" if prefer == "yoso" else "live"
+    return RaceOdds(
+        race_id=race_id,
+        bet_types=[],
+        prefer=preference,
+        status="unavailable",
+        reason=note,
+        encoding=ODDS_ENCODING,
+        quotes=[],
+        warning=note,
+        fetched_at=tokyo_now(),
+    )
+
+
+def _nar_final_odds_block(race_id: str, note: str) -> FinalRaceOdds:
+    from backend.utils.date_utils import tokyo_now
+
+    return FinalRaceOdds(
+        race_id=race_id,
+        bet_types=[],
+        prefer="live",
+        status="unavailable",
+        reason=note,
+        encoding=ODDS_ENCODING,
+        quotes=[],
+        warning=note,
+        fetched_at=tokyo_now(),
+        odds_final=False,
+        payouts=[],
+    )
+
+
+def _nar_history_block(note: str) -> HistoricalBatch:
+    from backend.utils.date_utils import tokyo_now
+
+    return HistoricalBatch(fetched_at=tokyo_now(), warning=note)
 
 
 def _uses_nar(race_id: str, circuit: str | None) -> bool:

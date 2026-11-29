@@ -10,6 +10,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import pytest
 import requests
 
 from backend.cli import main as cli_main
@@ -33,6 +34,9 @@ KAWASAKI = "202645111011"
 SHUTUBA = (FIXTURES / "nar_kawasaki_202645111011_shutuba.html").read_text(encoding="utf-8")
 RESULT = (FIXTURES / "nar_kawasaki_202645111011_result.html").read_text(encoding="utf-8")
 COURSES = (FIXTURES / "nar_racecourse_nankan.html").read_text(encoding="utf-8")
+OOI = "202544122910"
+OOI_SHUTUBA = (FIXTURES / "nar_ooi_202544122910_shutuba.html").read_text(encoding="utf-8")
+OOI_RESULT = (FIXTURES / "nar_ooi_202544122910_result.html").read_text(encoding="utf-8")
 
 
 class _Pages:
@@ -150,7 +154,9 @@ def test_kawasaki_card_keeps_night_post_bad_going_and_raw_class():
     assert race.track_condition_fetched_at is not None
     assert race.track_condition_fetched_at.isoformat().endswith("+09:00")
     assert race.race_class == "OP"
+    assert race.race_class_raw == "OP"
     assert race.race_grade == "OP"
+    assert race.race_name.startswith("富士見オープン")
     assert race.race_class != "オープン"
     assert race.weather == "曇"
     assert race.entry_count == 12
@@ -168,21 +174,33 @@ def test_kawasaki_card_keeps_night_post_bad_going_and_raw_class():
     assert card.warning is None or "accessD" not in card.warning
 
 
-def test_nar_class_labels_stay_raw():
+def test_nar_class_token_is_taken_from_the_breed_span():
     html = """
     <html><head><title>テスト 出馬表 | 2026年11月10日 川崎1R</title></head><body>
-      <div class="RaceName">C1選抜</div>
+      <div class="RaceList_Item02"><div class="RaceName">テスト</div></div>
       <div class="RaceData02"><span>9回</span><span>川崎</span><span>2日目</span>
-        <span>{label}</span><span>12頭</span></div>
+        <span>{raw}</span><span>12頭</span></div>
       <div class="RaceData01">15:10発走 / <span>ダ1400m</span> (左) / 天候:晴
         <span class="Item04">/ 馬場:稍</span></div>
     </body></html>
     """
-    for label in ("C1", "C2", "B2B3", "選抜"):
-        scraper, _client = _scraper({f"{NarScraper.BASE_URL}/race/shutuba.html": html.format(label=label)})
+    cases = {
+        "サラ系一般 C1": "C1",
+        "サラ系一般 C2": "C2",
+        "サラ系一般 C3": "C3",
+        "サラ系 B2B3": "B2B3",
+        "選抜": "選抜",
+        "サラ系一般 B3(一)": "B3(一)",
+        "新馬": "新馬",
+    }
+    for raw, token in cases.items():
+        scraper, _client = _scraper(
+            {f"{NarScraper.BASE_URL}/race/shutuba.html": html.format(raw=raw)}
+        )
         card = scraper.get_race_card("202645111001")
         assert card is not None
-        assert card.race.race_class == label
+        assert card.race.race_class == token
+        assert card.race.race_class_raw == raw
         assert card.race.track_condition == "稍重"
         assert card.race.track_condition_raw == "稍"
         assert card.race.race_class not in {"未勝利", "1勝クラス", "オープン"}
@@ -199,6 +217,9 @@ def test_kawasaki_result_payouts_skip_jra():
     assert settled.track_condition == "不良"
     assert settled.track_condition_raw == "不"
     assert settled.race_class == "OP"
+    assert settled.race_class_raw == "OP"
+    assert settled.race_name is not None
+    assert "富士見オープン" in settled.race_name
     assert settled.complete is True
     assert settled.result_phase == "confirmed"
     assert settled.source == "nar_html"
@@ -265,11 +286,96 @@ def test_block_stops_without_a_second_request():
             assert settled.http_status is None
 
 
-def test_nar_client_spaces_requests_and_does_not_retry_429():
-    client = nar_client()
-    assert client.min_request_interval >= 1.5
-    assert 429 not in client.retry_statuses
-    client.close()
+def _count_server(status: int, retry_after: str | None = None):
+    """Local stub. Counts requests and does not follow Retry-After itself."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        hits = 0
+
+        def do_GET(self):  # noqa: N802
+            type(self).hits += 1
+            body = b"refused"
+            self.send_response(status)
+            if retry_after is not None:
+                self.send_header("Retry-After", retry_after)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, _Handler
+
+
+def test_429_with_retry_after_is_one_request_for_nar_and_jra():
+    from backend.utils.http_client import HTTPClient
+
+    server, handler = _count_server(429, "1")
+    url = f"http://127.0.0.1:{server.server_address[1]}/limited"
+    try:
+        for client in (nar_client(), HTTPClient()):
+            before = handler.hits
+            with pytest.raises(requests.HTTPError) as caught:
+                client.get(url)
+            assert caught.value.response is not None
+            assert caught.value.response.status_code == 429
+            assert handler.hits == before + 1
+            assert client._last_request_time > 0
+            client.close()
+    finally:
+        server.shutdown()
+
+    server403, handler403 = _count_server(403)
+    url403 = f"http://127.0.0.1:{server403.server_address[1]}/denied"
+    try:
+        client = HTTPClient(min_request_interval=0)
+        with pytest.raises(requests.HTTPError):
+            client.get(url403)
+        assert handler403.hits == 1
+        client.close()
+    finally:
+        server403.shutdown()
+
+
+def test_nar_429_records_http_429_and_does_not_retry():
+    server, handler = _count_server(429, "1")
+    host = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        client = nar_client()
+        client.min_request_interval = 0
+        scraper = NarScraper(http_client=client, headless_render="off", fetch_mode="html")
+        scraper.BASE_URL = host
+        card = scraper.get_race_card(KAWASAKI)
+        assert handler.hits == 1
+        assert card is not None
+        assert card.blocked_reason == "http_429"
+        assert card.http_status == 429
+        assert card.warning is not None and "429" in card.warning
+        assert card.entries == []
+    finally:
+        server.shutdown()
+
+
+def test_failed_request_still_starts_the_spacing_clock():
+    from backend.utils.http_client import HTTPClient
+
+    server, _handler = _count_server(500)
+    url = f"http://127.0.0.1:{server.server_address[1]}/err"
+    client = HTTPClient(min_request_interval=1.5, max_retries=0)
+    try:
+        with pytest.raises(requests.RequestException):
+            client.get(url)
+        assert client._last_request_time > 0
+    finally:
+        server.shutdown()
+        client.close()
 
 
 def test_euc_jp_and_cp932_pages_decode():
@@ -349,3 +455,75 @@ def test_track_without_a_race_id_does_not_fetch(monkeypatch, capsys):
     assert payload["nar"]["racecourse"] is None
     assert "race_id" in (payload["nar"]["warning"] or "")
     assert client.calls == []
+
+
+def test_ooi_card_and_result_keep_b3_inside_the_breed_span():
+    scraper, client = _scraper(
+        {
+            f"{NarScraper.BASE_URL}/race/shutuba.html": OOI_SHUTUBA,
+            f"{NarScraper.BASE_URL}/race/result.html": OOI_RESULT,
+        }
+    )
+    card = scraper.get_race_card(OOI)
+    assert card is not None
+    assert card.race.venue == "大井"
+    assert card.race.race_date == date(2025, 12, 29)
+    assert card.race.race_class == "B3"
+    assert card.race.race_class_raw == "サラ系一般 B3"
+    assert card.race.race_name is not None
+    assert "乃木坂賞" in card.race.race_name
+    assert card.race.round_number == 14
+    settled = scraper.get_settled_race_result(OOI)
+    assert settled.race_class == "B3"
+    assert settled.race_class_raw == "サラ系一般 B3"
+    assert settled.race_name is not None
+    assert "乃木坂賞" in settled.race_name
+    assert settled.venue == "大井"
+    assert len(client.calls) == 2
+
+
+def test_unsupported_nar_venue_is_not_fetched():
+    from backend.services.race_service import RaceService
+
+    monbetsu = "202630111001"
+    assert parse_race_id(monbetsu).kind == "nar_unsupported"
+    assert parse_race_id(monbetsu).venue == "門別"
+    assert parse_race_id("202650111201").venue == "園田"
+    service = RaceService()
+    card = service.get_race_card(monbetsu)
+    assert card is not None
+    assert card.warning == "unsupported NAR venue"
+    assert card.entries == []
+    settled = service.get_settled_race_result(monbetsu)
+    assert settled.warning == "unsupported NAR venue"
+    assert settled.results == []
+    odds = service.get_race_odds(KAWASAKI)
+    assert odds.status == "unavailable"
+    assert odds.reason == "NAR race id is not supported by this command"
+    assert odds.quotes == []
+
+
+def test_cli_blocked_card_exits_nonzero(monkeypatch, capsys):
+    client = _Pages({}, error=_http_error(429))
+
+    class _Fixed(NarScraper):
+        def __init__(self, fetch_mode: str = "html"):
+            super().__init__(http_client=client, headless_render="off", fetch_mode="html")  # type: ignore[arg-type]
+
+    monkeypatch.setattr("backend.services.race_service.NarScraper", _Fixed)
+    monkeypatch.setattr(sys, "argv", ["backend.cli", "card", KAWASAKI, "--json"])
+    with pytest.raises(SystemExit) as caught:
+        cli_main()
+    assert caught.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["blocked_reason"] == "http_429"
+    assert payload["http_status"] == 429
+    assert "429" in (payload["warning"] or "")
+
+
+def test_cli_rejects_a_nar_id_on_odds(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["backend.cli", "odds", KAWASAKI, "--json"])
+    with pytest.raises(SystemExit) as caught:
+        cli_main()
+    assert caught.value.code == 1
+    assert "not supported" in capsys.readouterr().err

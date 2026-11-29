@@ -27,8 +27,8 @@ from backend.models.track import (
 from backend.scrapers.jra_headless import HeadlessTransport
 from backend.scrapers.netkeiba_scraper import (
     NetkeibaScraper,
-    _compact,
     _join_warnings,
+    _optional_text,
     _parse_going,
     _SettledHeader,
 )
@@ -44,7 +44,10 @@ NAR_CARD_FETCH_FAILED = "nar race card fetch failed"
 NAR_TRACK_NEEDS_RACE = "NAR track condition needs a race_id"
 NAR_NO_CUSHION = "NAR race header does not publish cushion or moisture"
 NAR_GOING_ABSENT = "馬場 was not on the NAR race header"
-_NAR_CLASS = re.compile(r"^(?:[ABC][1-4]){1,4}$|^(?:選抜|OP|オープン|新馬|未勝利)$")
+# A class token inside a longer span such as 「サラ系一般 B3」 or 「B3(一)」.
+_NAR_CLASS_TOKEN = re.compile(
+    r"(?:[ABC][1-4]){1,4}(?:[（(][^）)]{1,8}[）)])?|選抜|オープン|新馬|未勝利|OP"
+)
 _DIRECTION = re.compile(r"[（(]\s*(右|左|直線)\s*[）)]")
 
 
@@ -69,27 +72,36 @@ def going_from_soup(soup: BeautifulSoup) -> tuple[str | None, str | None]:
 
 
 def nar_grade_icon(soup: BeautifulSoup) -> str | None:
-    """Grade icon text, kept as printed. ``OP`` is not rewritten to オープン."""
-    icon = soup.select_one(".Icon_GradeType")
+    """Grade icon on this race, kept as printed. ``OP`` is not rewritten to オープン."""
+    icon = soup.select_one(".RaceList_Item02 .Icon_GradeType") or soup.select_one(
+        ".RaceName .Icon_GradeType"
+    )
     if not isinstance(icon, Tag):
         return None
-    text = _compact(icon.get_text())
+    text = " ".join(icon.get_text(" ", strip=True).split())
     if not text or len(text) > 12:
         return None
     return text
 
 
-def nar_class_label(soup: BeautifulSoup) -> str | None:
-    """Class span such as C1, B2B3, or 選抜. The race name is not a class."""
+def nar_class_fields(soup: BeautifulSoup) -> tuple[str | None, str | None]:
+    """Class token and the raw span. ``サラ系一般 B3`` yields ``B3`` and the full text.
+
+    The race name is not a class. A grade icon is used only when no span has a token.
+    """
     data02 = soup.select_one(".RaceData02")
     if isinstance(data02, Tag):
         for span in data02.find_all("span"):
             if not isinstance(span, Tag):
                 continue
-            text = _compact(span.get_text())
-            if _NAR_CLASS.fullmatch(text):
-                return text
-    return nar_grade_icon(soup)
+            raw = " ".join(span.get_text(" ", strip=True).split())
+            match = _NAR_CLASS_TOKEN.search(raw)
+            if match is not None:
+                return match.group(0), raw
+    icon = nar_grade_icon(soup)
+    if icon and _NAR_CLASS_TOKEN.search(icon):
+        return icon, icon
+    return None, None
 
 
 def nar_direction(soup: BeautifulSoup) -> str | None:
@@ -194,6 +206,8 @@ class NarScraper(NetkeibaScraper):
         return None
 
     def _parse_race_info(self, soup: BeautifulSoup, race_id: str) -> Race | None:
+        label, raw_class = nar_class_fields(soup)
+        grade = nar_grade_icon(soup)
         race = super()._parse_race_info(soup, race_id)
         if race is None:
             return None
@@ -216,10 +230,10 @@ class NarScraper(NetkeibaScraper):
             updates["track_condition_fetched_at"] = stamp
         if race.post_time:
             updates["post_time_source"] = source
-        label = nar_class_label(soup)
-        grade = nar_grade_icon(soup)
         if label:
             updates["race_class"] = label
+        if raw_class:
+            updates["race_class_raw"] = raw_class
         if grade:
             updates["race_grade"] = grade
         direction = nar_direction(soup)
@@ -234,15 +248,30 @@ class NarScraper(NetkeibaScraper):
         return race.model_copy(update=updates)
 
     def _settled_header(self, soup: BeautifulSoup) -> _SettledHeader:
+        label, raw_class = nar_class_fields(soup)
         header = super()._settled_header(soup)
         raw, normalized = going_from_soup(soup)
         if normalized is not None:
             header.track_condition = normalized
         header.track_condition_raw = raw
-        label = nar_class_label(soup)
         if label:
             header.race_class = label
+        header.race_class_raw = raw_class
         return header
+
+    def _settled_race_name(self, soup: BeautifulSoup) -> str | None:
+        """NAR prints the name on ``div.RaceName``, not ``h1.RaceName``."""
+        named = super()._settled_race_name(soup)
+        if named:
+            return named
+        node = soup.select_one(".RaceList_Item02 .RaceName") or soup.select_one("div.RaceName")
+        if not isinstance(node, Tag):
+            return None
+        # Copy so stripping the grade icon does not remove it from the live document.
+        fragment = BeautifulSoup(str(node), "lxml")
+        for icon in fragment.select(".Icon_GradeType"):
+            icon.extract()
+        return _optional_text(fragment.get_text())
 
     def _page_source(self) -> str:
         client = self._active_client
@@ -263,6 +292,12 @@ class NarScraper(NetkeibaScraper):
         update: dict[str, object] = {}
         if header.track_condition_raw:
             update["track_condition_raw"] = header.track_condition_raw
+        if header.race_class:
+            update["race_class"] = header.race_class
+        if header.race_class_raw:
+            update["race_class_raw"] = header.race_class_raw
+        if header.race_name:
+            update["race_name"] = header.race_name
         if note:
             update["warning"] = _join_warnings(settled.warning, note)
         source = self._page_source()
@@ -338,8 +373,13 @@ class NarScraper(NetkeibaScraper):
             track_type="不明",
             track_bias=unpublished_bias(blocked_reason=blocked),
         )
-        del http_status
-        return RaceCard(race=race, entries=[], warning=warning)
+        return RaceCard(
+            race=race,
+            entries=[],
+            warning=warning,
+            http_status=http_status if http_status in {401, 403, 429} else None,
+            blocked_reason=blocked,  # type: ignore[arg-type]
+        )
 
     def track_for_race(self, race_id: str) -> TrackInfo:
         """馬場 from the race header. Cushion and moisture stay null."""

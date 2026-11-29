@@ -39,6 +39,24 @@ NAR_VENUE_CODES: dict[str, str] = {
 }
 NAR_VENUE_BY_NAME = {name: code for code, name in NAR_VENUE_CODES.items()}
 
+# Other local tracks on the same racecourse list (jyo_cd). Phase 1 does not
+# fetch them. Recognizing the id stops it falling through to the JRA path.
+OTHER_NAR_VENUE_CODES: dict[str, str] = {
+    "30": "門別",
+    "35": "盛岡",
+    "36": "水沢",
+    "46": "金沢",
+    "47": "笠松",
+    "48": "名古屋",
+    "50": "園田",
+    "51": "姫路",
+    "54": "高知",
+    "55": "佐賀",
+    "65": "帯広",
+}
+UNSUPPORTED_NAR_VENUE = "unsupported NAR venue"
+NAR_COMMAND_UNSUPPORTED = "NAR race id is not supported by this command"
+
 
 @dataclass(frozen=True)
 class ParsedRaceId:
@@ -54,11 +72,8 @@ class ParsedRaceId:
     race_date: date | None
 
 
-def _nar_race_id(body: str) -> ParsedRaceId | None:
-    """year + NAR venue + MMDD + race. The middle digits are a calendar date, not 回次."""
-    code = body[4:6]
-    if code not in NAR_VENUE_CODES:
-        return None
+def _nar_calendar(body: str) -> tuple[date, int] | None:
+    """MMDD and race number from a NAR-shaped id. An invalid date is null."""
     race_number = int(body[10:12])
     if not 1 <= race_number <= 12:
         return None
@@ -66,16 +81,40 @@ def _nar_race_id(body: str) -> ParsedRaceId | None:
         meeting = date(int(body[:4]), int(body[6:8]), int(body[8:10]))
     except ValueError:
         return None
+    return meeting, race_number
+
+
+def _nar_race_id(body: str) -> ParsedRaceId | None:
+    """year + NAR venue + MMDD + race. The middle digits are a calendar date, not 回次."""
+    code = body[4:6]
+    venues = NAR_VENUE_CODES if code in NAR_VENUE_CODES else OTHER_NAR_VENUE_CODES
+    if code not in venues:
+        return None
+    parsed = _nar_calendar(body)
+    if parsed is None:
+        return None
+    meeting, race_number = parsed
+    kind = "nar" if code in NAR_VENUE_CODES else "nar_unsupported"
     return ParsedRaceId(
-        kind="nar",
+        kind=kind,
         year=meeting.year,
         venue_code=code,
-        venue=NAR_VENUE_CODES[code],
+        venue=venues[code],
         kai=None,
         day_number=None,
         race_number=race_number,
         race_date=meeting,
     )
+
+
+def jra_only_command_block(race_id: str) -> str | None:
+    """Warning when a NAR id must not be sent down a JRA-only command. No fetch."""
+    kind = parse_race_id(race_id).kind
+    if kind == "nar_unsupported":
+        return UNSUPPORTED_NAR_VENUE
+    if kind == "nar":
+        return NAR_COMMAND_UNSUPPORTED
+    return None
 
 
 def parse_race_id(race_id: str) -> ParsedRaceId:
@@ -165,7 +204,7 @@ def page_mismatch_warning(
             parts.append(f"kai id={parsed.kai} page={round_number}")
         if day_number is not None and parsed.day_number is not None and day_number != parsed.day_number:
             parts.append(f"day id={parsed.day_number} page={day_number}")
-    elif parsed.kind == "nar":
+    elif parsed.kind in {"nar", "nar_unsupported"}:
         # 回次 is not in the id. 川崎「9回」 is not a mismatch.
         if race_date is not None and parsed.race_date is not None and race_date != parsed.race_date:
             parts.append(f"date id={parsed.race_date.isoformat()} page={race_date.isoformat()}")

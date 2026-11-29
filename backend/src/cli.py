@@ -17,7 +17,7 @@ from backend.models.race import RacePayout, SettledFinisher, SettledRaceResult, 
 from backend.models.race_trends import RaceTrendReport, TrendBucket
 from backend.models.running_style import RunningStyle
 from backend.models.training import Training
-from backend.scrapers.race_ids import NAR_VENUE_BY_NAME, parse_race_id
+from backend.scrapers.race_ids import NAR_VENUE_BY_NAME, jra_only_command_block, parse_race_id
 from backend.scrapers.runner_status import join_warnings
 from backend.scrapers.track_freshness import parse_race_day, require_finite_seconds
 from backend.services.prediction_report import (
@@ -87,6 +87,34 @@ def _jra_fetch_flags() -> argparse.ArgumentParser:
         ),
     )
     return flags
+
+
+def _exit_if_blocked(model: Any) -> None:
+    """A refused page is an error. A missing race stays exit 0."""
+    reason = getattr(model, "blocked_reason", None)
+    status = getattr(model, "http_status", None)
+    warning = getattr(model, "warning", None) or ""
+    if reason in {"captcha", "challenge", "login", "http_403", "http_429"} or status in {
+        401,
+        403,
+        429,
+    }:
+        sys.exit(1)
+    if warning == "unsupported NAR venue" or getattr(model, "reason", None) in {
+        "unsupported NAR venue",
+        "NAR race id is not supported by this command",
+    }:
+        sys.exit(1)
+
+
+def _refuse_jra_only(race_id: str | None) -> None:
+    """NAR ids do not go through odds, history, or training."""
+    if not race_id:
+        return
+    note = jra_only_command_block(race_id)
+    if note:
+        print(note, file=sys.stderr)
+        sys.exit(1)
 
 
 def _add_circuit(parser: argparse.ArgumentParser) -> None:
@@ -234,6 +262,7 @@ def cmd_race_card(args):
             return
         if args.json:
             print_json(race_card)
+            _exit_if_blocked(race_card)
             return
 
         print(f"\n=== 出馬表: {race_card.race.race_name} ===")
@@ -261,10 +290,12 @@ def cmd_race_card(args):
             )
         if race_card.warning:
             print(f"警告: {race_card.warning}")
+        _exit_if_blocked(race_card)
 
 
 def cmd_horse(args):
     """Get horse information."""
+    _refuse_jra_only(args.horse_id)
     with _open_service(RaceService, args) as service:
         horse = service.get_horse_info(args.horse_id)
         if not horse:
@@ -508,6 +539,10 @@ def _track_is_nar(args: Any) -> bool:
 
 def cmd_track(args):
     """Get detailed track (baba) information."""
+    race_id = getattr(args, "race_id", None)
+    if race_id and parse_race_id(race_id).kind == "nar_unsupported":
+        print("unsupported NAR venue", file=sys.stderr)
+        sys.exit(1)
     if _track_is_nar(args):
         with _open_service(RaceService, args) as service:
             info = service.nar_scraper.track_for_race(getattr(args, "race_id", None) or "")
@@ -582,6 +617,7 @@ def cmd_track(args):
 
 def cmd_final_odds(args):
     """Final wide, umaren, and sanrenpuku odds for a past race."""
+    _refuse_jra_only(args.race_id)
     meeting, venue, date_note = _expect_meeting(args)
     final_kwargs: dict[str, object] = {}
     if meeting is not None:
@@ -645,6 +681,7 @@ def _format_final_quote(quote: OddsQuote) -> str:
 
 def cmd_odds(args):
     """Get win, wide, umaren, and sanrenpuku odds quotes."""
+    _refuse_jra_only(args.race_id)
     with _open_service(RaceService, args) as service:
         meeting, venue, date_note = _expect_meeting(args)
         odds_kwargs: dict[str, object] = {}
@@ -809,9 +846,11 @@ def cmd_result(args):
 
     if args.json:
         print_json(settled)
+        _exit_if_blocked(settled)
         return
 
     _print_settled_result(settled)
+    _exit_if_blocked(settled)
 
 
 def _print_settled_result(settled: SettledRaceResult) -> None:
@@ -893,6 +932,7 @@ def _format_payout(payout: RacePayout) -> str:
 
 def cmd_history(args):
     """Past flat races: final odds, payouts, and the full finish order."""
+    _refuse_jra_only(args.race_id)
     if not args.race_id and not args.date and not args.date_from:
         print("race_id か --date か --from を指定してください")
         sys.exit(1)

@@ -1616,6 +1616,7 @@ class _SettledHeader:
     race_number: int | None = None
     result_phase: str | None = None
     track_condition_raw: str | None = None
+    race_class_raw: str | None = None
 
 
 def fewer_recent_runs_warning(requested: int) -> str:

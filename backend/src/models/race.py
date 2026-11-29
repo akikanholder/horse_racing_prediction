@@ -223,7 +223,14 @@ class Race(BaseModel):
         None, description="馬場状態を得た時刻。Asia/Tokyo（+09:00）"
     )
     weather: str | None = Field(None, description="天候")
-    race_class: str | None = Field(None, description="クラス")
+    race_class: str | None = Field(
+        None,
+        description="クラス記号。C1、B3、B2B3、選抜、OP、新馬。欄の全文は race_class_raw",
+    )
+    race_class_raw: str | None = Field(
+        None,
+        description="クラス欄の印字。サラ系一般 B3 のように品種と一緒のときも全文を残す",
+    )
     race_grade: str | None = Field(None, description="グレード")
     age_condition: str | None = Field(None, description="年齢条件")
     sex_condition: str | None = Field(None, description="性別条件")
@@ -245,6 +252,14 @@ class RaceCard(BaseModel):
 
     race: Race
     entries: list[RaceEntry] = Field(default_factory=list, description="出走馬リスト")
+    http_status: int | None = Field(
+        None,
+        description="取得が HTTP 401、403、429 で止まったときのステータス。止まっていなければ null",
+    )
+    blocked_reason: Literal["captcha", "challenge", "login", "http_403", "http_429"] | None = Field(
+        None,
+        description="出馬表の取得を止めた理由。止まっていなければ null",
+    )
     warning: str | None = Field(
         None,
         description=(
@@ -408,9 +423,13 @@ class SettledRaceResult(BaseModel):
     race_class: str | None = Field(
         None,
         description=(
-            "クラス。結果ページに印字されたときだけ。レース名からは作らない。"
-            "地方の C1、C2、B2B3、選抜、OP は印字のまま"
+            "クラス記号。結果ページの欄から取り出した C1、B3、B2B3、選抜、OP、新馬。"
+            "レース名からは作らない。欄の全文は race_class_raw"
         ),
+    )
+    race_class_raw: str | None = Field(
+        None,
+        description="クラス欄の印字。サラ系一般 B3 の全文。記号だけならその文字",
     )
     entry_count: int | None = Field(None, description="ページの N頭。印字が無ければ null")
     fetched_at: datetime = Field(
