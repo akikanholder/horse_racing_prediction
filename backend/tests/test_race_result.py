@@ -218,7 +218,9 @@ def test_arima_kinen_finish_and_payouts_come_from_the_result_page():
     assert client.calls[0]["params"] == {"race_id": RACE_ID}
     assert client.calls[0]["encoding"] == "utf-8"
     headers = client.calls[0]["headers"]
-    assert "Chrome/140" in headers["User-Agent"]
+    from backend.utils.host_policy import tool_user_agent
+
+    assert headers["User-Agent"] == tool_user_agent()
     assert "text/html" in headers["Accept"]
     assert headers["Referer"] == "https://race.netkeiba.com/top/"
 

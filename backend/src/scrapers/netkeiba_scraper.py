@@ -92,6 +92,7 @@ from backend.utils.date_utils import (
     parse_post_time,
     tokyo_now,
 )
+from backend.utils.host_policy import tool_user_agent
 from backend.utils.http_client import HTTPClient
 
 logger = logging.getLogger(__name__)
@@ -1935,13 +1936,9 @@ class NetkeibaScraper(BaseScraper):
     BASE_URL = "https://race.netkeiba.com"
     DB_URL = "https://db.netkeiba.com"
     ENCODING = "euc-jp"
-    # Same browser UA as the odds client. Accept stays HTML because this is a page.
+    # Tool name and contact URL. Accept stays HTML because this is a page.
     BROWSER_HEADERS = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/140.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": tool_user_agent(),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
     }

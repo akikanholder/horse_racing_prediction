@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Sequence
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,17 @@ from backend.services.prediction_store import (
 from backend.services.race_id_service import RaceIdService
 from backend.services.race_service import RaceService
 from backend.services.track_info_service import TrackInfoService
+from backend.utils.date_utils import TOKYO
+from backend.utils.host_policy import (
+    CapExceeded,
+    GateStateError,
+    HostCooldown,
+    HostStopped,
+    PolicyViolation,
+    ResumeNotConfirmed,
+    UnknownHost,
+)
+from backend.utils.shared_gate import active_gate, describe_state, format_history, set_wait_policy
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +94,23 @@ def _jra_fetch_flags() -> argparse.ArgumentParser:
         help=(
             "JRA公式と南関（nar.netkeiba.com）の取得。"
             "html は HTTP。headless はブラウザ。auto は HTML のあと JSON、同一サイト、ヘッドレス。"
-            "403・429・ログイン・captcha は取り直さない"
+            "JRA公式の 403・429・captcha・チャレンジは共有ゲートが最大5回再試行する。"
+            "待つのは --wait-cooldown のときだけ。それ以外は次に試せる時刻を残して戻る。"
+            "netkeiba など JRA 以外は 1 回目で止める。401 は再試行しない"
+        ),
+    )
+    flags.add_argument(
+        "--wait-cooldown",
+        action="store_true",
+        help="JRA公式の再試行待ちをこのプロセスで行う。付けないときは待たずに戻る",
+    )
+    flags.add_argument(
+        "--cooldown-max-wait",
+        type=_finite_arg("cooldown-max-wait"),
+        default=None,
+        help=(
+            "--wait-cooldown の待ちの上限（分）。超える待ちは待たずに戻る。"
+            "馬場の --max-wait とは別で、あちらは測定の待ち（秒）"
         ),
     )
     return flags
@@ -1368,6 +1395,84 @@ def cmd_predictions_roi(args):
     sys.stdout.write(format_roi(report))
 
 
+def _apply_wait_policy(args: Any) -> None:
+    """Waiting is off unless the command was given ``--wait-cooldown``."""
+    if not getattr(args, "wait_cooldown", False):
+        return
+    minutes = getattr(args, "cooldown_max_wait", None)
+    set_wait_policy(True, None if minutes is None else float(minutes) * 60.0)
+
+
+def cmd_host_state(args: Any) -> None:
+    """Print the shared gate. A corrupt file is an error and is not rewritten."""
+    gate = active_gate()
+    try:
+        view = describe_state(gate.snapshot())
+    except GateStateError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    view["state_dir"] = str(gate.directory)
+    if args.json:
+        print_json(view)
+        return
+    print(f"state_dir: {view['state_dir']}")
+    print(f"global_daily: {view['global_daily']} / {view['global_daily_cap']}")
+    hosts = view["hosts"]
+    if not hosts:
+        print("hosts: none")
+        return
+    for name, host in hosts.items():
+        print(
+            f"{name}: status={host['status']} refusals={host['refusals']} "
+            f"daily={host['daily']} hourly={host['hourly']} "
+            f"next_attempt_at={host['next_attempt_at']}"
+        )
+
+
+def cmd_host_state_resume(args: Any) -> None:
+    """Clear a stop only when ``--confirm`` was passed."""
+    gate = active_gate()
+    try:
+        host = gate.resume(args.host, confirm=bool(args.confirm))
+    except ResumeNotConfirmed:
+        print("resume には --confirm が必要です。状態は変えていません。", file=sys.stderr)
+        sys.exit(2)
+    except UnknownHost:
+        print(f"unknown host: {args.host}", file=sys.stderr)
+        sys.exit(2)
+    except GateStateError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print_json({"host": args.host, "status": host.get("status")})
+        return
+    print(f"{args.host}: {host.get('status')}")
+
+
+def cmd_host_state_history(args: Any) -> None:
+    """Print refusal, stop, and resume events."""
+    gate = active_gate()
+    try:
+        rows = format_history(gate.history())
+    except GateStateError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print_json(rows)
+        return
+    if not rows:
+        print("記録はありません")
+        return
+    for row in rows:
+        print(
+            " ".join(
+                f"{key}={value}"
+                for key, value in row.items()
+                if value is not None
+            )
+        )
+
+
 def cmd_venues(args):
     """Get venue schedules."""
     with _open_service(RaceService, args) as service:
@@ -1453,10 +1558,7 @@ def main():
             "近走はログイン無しで見える成績だけ。netkeiba の資格情報は使わない。"
             "過去走であり、確定したレース結果ではない。着順と払戻の精算は result を使う。"
             "血統がページに無いときは null と warning。脚質はオッズやレース名からは作らない。"
-            "調教は競馬ブックの調教ページと speedkeiba の今週の重賞記事。"
-            "KEIBABOOK_LOGIN_ID と KEIBABOOK_PASSWORD、または KEIBABOOK_COOKIE があるときだけ"
-            "馬個別の調教履歴を読む。未設定やログイン失敗は匿名のまま。"
-            "umacd は出馬表か馬検索のリンクにあり、生年月日が一致するときだけ対応づける。"
+            "調教は競馬ブックと speedkeiba からは取らない。"
             "当日のトラックバイアスは出さない（開催日が無いので accessD/JRADB を開かず、warning 付きの null）。"
             "馬場状態・芝ダート・距離は近走の各行と、出馬表の race.track_bias にある。"
         ),
@@ -1905,9 +2007,39 @@ def main():
     _prediction_flags(roi_parser)
     roi_parser.set_defaults(func=cmd_predictions_roi)
 
+    host_parser = subparsers.add_parser(
+        "host-state",
+        help="共有ゲートの状態を表示し、止めたホストを手動で再開する",
+        description=(
+            "状態は $HRP_STATE_DIR（既定 ~/.local/state/horse_racing_prediction）の gate.json。"
+            "host-state は表示。host-state history は拒否と再開の記録。"
+            "host-state resume <host> --confirm だけが stopped を解除する。"
+            "host は jra、netkeiba、egress-check。"
+        ),
+    )
+    host_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    host_sub = host_parser.add_subparsers(dest="host_state_command")
+    host_parser.set_defaults(func=cmd_host_state)
+    resume_parser = host_sub.add_parser(
+        "resume",
+        help="止めたホストを手動で再開する",
+    )
+    resume_parser.add_argument("host", help="jra、netkeiba、egress-check")
+    resume_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="この指定が無いと状態は変えない",
+    )
+    resume_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    resume_parser.set_defaults(func=cmd_host_state_resume)
+    history_parser = host_sub.add_parser("history", help="拒否・停止・再開の記録を表示する")
+    history_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    history_parser.set_defaults(func=cmd_host_state_history)
+
     args = parser.parse_args()
 
     setup_logging(args.verbose)
+    _apply_wait_policy(args)
 
     if args.command is None:
         parser.print_help()
@@ -1917,6 +2049,19 @@ def main():
         args.func(args)
     except KeyboardInterrupt:
         print("\n中断しました")
+        sys.exit(1)
+    except HostCooldown as cooldown:
+        when = datetime.fromtimestamp(cooldown.next_attempt_at, TOKYO).isoformat()
+        print(
+            f"jra_cooldown: host={cooldown.host} next_attempt_at={when}",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    except HostStopped as stopped:
+        print(f"stopped: host={stopped.host} {stopped.stop_reason}", file=sys.stderr)
+        sys.exit(1)
+    except (PolicyViolation, CapExceeded, GateStateError) as blocked:
+        print(str(blocked), file=sys.stderr)
         sys.exit(1)
     except Exception as e:
         logger.error(f"エラーが発生しました: {e}")

@@ -6,24 +6,17 @@ import sys
 from datetime import date
 from pathlib import Path
 
-import pytest
-import requests
-
 from backend.models.training import (
     SOURCE_KEIBABOOK_CRIREKI,
     SOURCE_KEIBABOOK_SMART,
     SOURCE_SPEEDKEIBA,
-    TRAINING_FETCH_FAILED,
     TRAINING_HISTORY_EMPTY,
     TRAINING_HISTORY_REQUIRES_LOGIN,
     TRAINING_HORSE_UNAVAILABLE,
-    TRAINING_LOGIN_FAILED,
-    TRAINING_NOT_ON_EITHER,
-    TRAINING_NOT_ON_KEIBABOOK,
+    TRAINING_NOT_FETCHED,
     TRAINING_TABLE_MALFORMED,
     TRAINING_TABLE_NOT_FOUND,
     TRAINING_THIN,
-    TRAINING_UMACD_UNMAPPED,
     unavailable_training,
 )
 from backend.scrapers.day_of_bias import not_loaded_publication
@@ -31,13 +24,8 @@ from backend.scrapers.training_scraper import (
     ENV_KEIBABOOK_COOKIE,
     ENV_KEIBABOOK_LOGIN_ID,
     ENV_KEIBABOOK_PASSWORD,
-    KEIBABOOK_CRIREKI,
-    KEIBABOOK_CYOKYO,
-    KEIBABOOK_HORSE_SEARCH,
     KEIBABOOK_LOGIN,
     KEIBABOOK_LOGINCHECK,
-    KEIBABOOK_SYUTUBA,
-    SPEEDKEIBA_INDEX,
     KeibabookCredentials,
     TrainingScraper,
     UmacdCandidate,
@@ -245,114 +233,29 @@ def test_speedkeiba_index_matches_one_graded_race_title():
     assert match_speedkeiba_article("キタサンブラック記念", articles) is None
 
 
-def test_race_training_prefers_keibabook_and_does_not_invent_the_missing_horse():
-    client = _Pages(
-        {
-            KEIBABOOK_CYOKYO.format(race_id=RACE_ID): _load("keibabook_cyokyo.html"),
-            SPEEDKEIBA_INDEX: _load("speedkeiba_index.html"),
-            "https://speedkeiba.com/week/sprinters": _load("speedkeiba_article.html"),
-        }
-    )
+def test_race_training_does_not_fetch_keibabook_or_speedkeiba():
+    client = _Pages({})
     scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
     chosen = scraper.training_for_race(
         RACE_ID,
         "スプリンターズＳ",
         ["サルヴァトーレ", "エイ", "ビー", "シー"],
     )
-    assert chosen["サルヴァトーレ"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["サルヴァトーレ"].workouts[0].time == "66.6"
-    assert chosen["エイ"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["エイ"].workouts[0].time == "83.2"
-    assert "11.1" not in _dump(chosen["エイ"])
-    assert chosen["ビー"].source == SOURCE_SPEEDKEIBA
-    assert chosen["ビー"].workouts[-1].time == "51.9 – 37.1 – 11.5"
-    assert "17.3" not in _dump(chosen["ビー"])
-    missing = chosen["シー"]
-    assert missing.workouts == []
-    assert missing.source is None
-    assert missing.warning == TRAINING_NOT_ON_EITHER
-    assert "99.9" not in _dump(missing)
+    assert client.calls == []
+    for training in chosen.values():
+        assert training.workouts == []
+        assert training.source is None
+        assert training.warning == TRAINING_NOT_FETCHED
 
 
-def test_maiden_race_does_not_open_a_speedkeiba_article():
-    client = _Pages(
-        {
-            KEIBABOOK_CYOKYO.format(race_id=RACE_ID): _load("keibabook_cyokyo_absent.html"),
-            SPEEDKEIBA_INDEX: _load("speedkeiba_index.html"),
-        }
-    )
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "3歳未勝利", ["エイ"])
-    assert chosen["エイ"].warning == TRAINING_TABLE_NOT_FOUND
-    assert chosen["エイ"].workouts == []
-    assert all("week/" not in url for url in client.calls)
-
-
-def test_bad_race_id_does_not_fetch_keibabook():
-    client = _Pages({SPEEDKEIBA_INDEX: _load("speedkeiba_index.html")})
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race("not-a-race", "未勝利", ["エイ"])
-    assert chosen["エイ"].warning == TRAINING_NOT_ON_KEIBABOOK
-    assert client.calls == [SPEEDKEIBA_INDEX]
-
-
-def test_keibabook_fetch_failure_stays_empty():
-    client = _Pages(
-        {
-            KEIBABOOK_CYOKYO.format(race_id=RACE_ID): requests.RequestException("timeout"),
-            SPEEDKEIBA_INDEX: _load("speedkeiba_index.html"),
-        }
-    )
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "3歳未勝利", ["エイ"])
-    assert chosen["エイ"].warning == TRAINING_FETCH_FAILED
-    assert chosen["エイ"].workouts == []
-
-
-def test_horse_training_uses_one_speedkeiba_article():
-    client = _Pages(
-        {
-            SPEEDKEIBA_INDEX: _load("speedkeiba_index.html"),
-            "https://speedkeiba.com/week/sprinters": _load("speedkeiba_article.html"),
-            "https://speedkeiba.com/week/sirius": _load("speedkeiba_article_absent.html"),
-        }
-    )
+def test_horse_training_does_not_fetch():
+    client = _Pages({})
     scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
     training = scraper.training_for_horse("ビー")
-    assert training.source == SOURCE_SPEEDKEIBA
-    assert training.workouts[0].course == "美浦 W"
-    assert training.data_sufficiency == "sufficient"
-    missed = scraper.training_for_horse("シー")
-    assert missed.warning == TRAINING_HORSE_UNAVAILABLE
-    assert missed.workouts == []
-    assert "login" in missed.warning
-
-
-def test_horse_on_two_articles_is_not_merged():
-    index = """
-    <h3><a href="https://speedkeiba.com/week/a">スプリンターズステークス 2026 調教タイム</a></h3>
-    <h3><a href="https://speedkeiba.com/week/b">シリウスステークス 2026 調教タイム</a></h3>
-    """
-    client = _Pages(
-        {
-            SPEEDKEIBA_INDEX: index,
-            "https://speedkeiba.com/week/a": _load("speedkeiba_article.html"),
-            "https://speedkeiba.com/week/b": _load("speedkeiba_article.html"),
-        }
-    )
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    training = scraper.training_for_horse("ビー")
+    assert training.warning == TRAINING_NOT_FETCHED
     assert training.workouts == []
-    assert training.warning == "training ambiguous on speedkeiba"
     assert training.source is None
-
-
-def test_speedkeiba_index_failure_on_a_horse_is_fetch_failed():
-    client = _Pages({SPEEDKEIBA_INDEX: requests.RequestException("down")})
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    training = scraper.training_for_horse("ビー")
-    assert training.warning == TRAINING_FETCH_FAILED
-    assert training.workouts == []
+    assert client.calls == []
 
 
 def test_one_dated_workout_is_thin():
@@ -435,11 +338,10 @@ def test_cli_help_mentions_training_and_login():
         capture_output=True,
         text=True,
     )
-    assert "調教" in completed.stdout
-    assert "ログイン" in completed.stdout
-    assert "KEIBABOOK_LOGIN_ID" in completed.stdout
-    assert "KEIBABOOK_PASSWORD" in completed.stdout
-    assert "KEIBABOOK_COOKIE" in completed.stdout
+    help_text = " ".join(completed.stdout.split())
+    assert "調教" in help_text
+    assert "競馬ブックと speedkeiba からは取らない" in help_text
+    assert "KEIBABOOK_LOGIN_ID" not in help_text
 
 
 _MEMBER = KeibabookCredentials(login_id="member", password="secret")
@@ -579,235 +481,19 @@ def test_search_keeps_only_the_row_whose_birth_year_and_sex_match():
     assert select_umacd(profile, "シー", date(2022, 3, 5), "牡") is None
 
 
-def test_logged_in_crireki_fills_a_horse_missing_from_the_anonymous_page():
-    crireki = KEIBABOOK_CRIREKI.format(umacd="0000003")
-    client = _Web(
-        _member_pages(
-            {
-                ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load("keibabook_cyokyo.html"),
-                ("GET", KEIBABOOK_SYUTUBA.format(race_id=RACE_ID)): _load("keibabook_syutuba.html"),
-                ("GET", crireki): _load("keibabook_crireki.html"),
-                ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-                ("GET", "https://speedkeiba.com/week/sprinters"): _load("speedkeiba_article.html"),
-            }
-        )
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(
-        RACE_ID, "スプリンターズＳ", ["サルヴァトーレ", "シー", "ビー", "未知"]
-    )
-    assert chosen["サルヴァトーレ"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["サルヴァトーレ"].workouts[0].time == "66.6"
-    covered = chosen["シー"]
-    assert covered.source == SOURCE_KEIBABOOK_CRIREKI
-    assert covered.data_sufficiency == "sufficient"
-    assert covered.workouts[1].time == "67.4"
-    assert covered.summary is not None
-    assert covered.summary.comment == "動き良い"
-    dumped = _dump(covered)
-    assert "99.9" not in dumped
-    assert "人気" not in dumped
-    assert "secret" not in dumped
-    assert chosen["ビー"].source == SOURCE_SPEEDKEIBA
-    assert chosen["未知"].workouts == []
-    assert chosen["未知"].warning == TRAINING_NOT_ON_EITHER
-    urls = [url for _method, url in client.calls]
-    assert crireki in urls
-    assert KEIBABOOK_CRIREKI.format(umacd="0000004") not in urls
-    login_post = [data for url, data in client.posted if url == KEIBABOOK_LOGIN][0]
-    assert login_post is not None
-    assert login_post["login_id"] == "member"
-    assert login_post["pswd"] == "secret"
-
-
-def test_member_cyokyo_page_covers_the_horse_without_opening_crireki():
-    client = _Web(
-        _member_pages(
-            {
-                ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load("keibabook_crireki.html"),
-                ("GET", KEIBABOOK_SYUTUBA.format(race_id=RACE_ID)): _load("keibabook_syutuba.html"),
-                ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-            }
-        )
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "未勝利", ["シー"])
-    assert chosen["シー"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["シー"].workouts[1].time == "67.4"
-    assert all("/crireki" not in url for _method, url in client.calls)
-
-
-def test_failed_login_keeps_anonymous_clocks_and_skips_history():
-    pages = _member_pages(
-        {
-            ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load("keibabook_cyokyo.html"),
-            ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-            ("GET", "https://speedkeiba.com/week/sprinters"): _load("speedkeiba_article.html"),
-        }
-    )
-    pages[("POST", KEIBABOOK_LOGINCHECK)] = _load("keibabook_logincheck_out.html")
-    client = _Web(pages)
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "スプリンターズＳ", ["サルヴァトーレ", "シー"])
-    assert chosen["サルヴァトーレ"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["サルヴァトーレ"].workouts[0].time == "66.6"
-    missed = chosen["シー"]
-    assert missed.workouts == []
-    assert missed.warning == TRAINING_LOGIN_FAILED
-    assert missed.source is None
-    assert all("/crireki" not in url and "syutuba" not in url for _method, url in client.calls)
-
-
-def test_malformed_crireki_drops_the_row_and_locked_history_stays_empty():
-    crireki = KEIBABOOK_CRIREKI.format(umacd="0000003")
-    client = _Web(
-        _member_pages(
-            {
-                ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load(
-                    "keibabook_cyokyo_absent.html"
-                ),
-                ("GET", KEIBABOOK_SYUTUBA.format(race_id=RACE_ID)): _load("keibabook_syutuba.html"),
-                ("GET", crireki): _load("keibabook_crireki_malformed.html"),
-                ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-            }
-        )
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    broken = scraper.training_for_race(RACE_ID, "未勝利", ["シー"])["シー"]
-    assert broken.workouts == []
-    assert broken.warning == TRAINING_TABLE_MALFORMED
-    assert "67.4" not in _dump(broken)
-
-    client.pages[("GET", crireki)] = _load("keibabook_crireki_locked.html")
-    scraper._login_state = None
-    locked = scraper.training_for_race(RACE_ID, "未勝利", ["シー"])["シー"]
-    assert locked.workouts == []
-    assert locked.warning == TRAINING_HISTORY_REQUIRES_LOGIN
-
-    client.pages[("GET", crireki)] = _load("keibabook_crireki_empty.html")
-    scraper._login_state = None
-    empty = scraper.training_for_race(RACE_ID, "未勝利", ["シー"])["シー"]
-    assert empty.warning == TRAINING_HISTORY_EMPTY
-    assert empty.workouts == []
-
-
-def test_login_form_without_a_token_does_not_pretend_success():
-    client = _Web(
-        {
-            ("GET", KEIBABOOK_LOGIN): "<html><form></form></html>",
-            ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load("keibabook_cyokyo.html"),
-            ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-        }
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "未勝利", ["サルヴァトーレ", "シー"])
-    assert chosen["サルヴァトーレ"].source == SOURCE_KEIBABOOK_SMART
-    assert chosen["シー"].workouts == []
-    assert chosen["シー"].warning == TRAINING_LOGIN_FAILED
-    assert all(method != "POST" for method, _url in client.calls)
-
-
-def test_anonymous_race_does_not_call_login_or_crireki():
-    client = _Web(
-        {
-            ("GET", KEIBABOOK_CYOKYO.format(race_id=RACE_ID)): _load("keibabook_cyokyo.html"),
-            ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-        }
-    )
-    scraper = TrainingScraper(http_client=client)  # type: ignore[arg-type]
-    chosen = scraper.training_for_race(RACE_ID, "未勝利", ["サルヴァトーレ"])
-    assert chosen["サルヴァトーレ"].source == SOURCE_KEIBABOOK_SMART
-    assert [method for method, _url in client.calls] == ["GET", "GET"]
-    assert all("login" not in url and "crireki" not in url for _method, url in client.calls)
-
-
-def test_horse_history_follows_the_matching_search_link_only():
-    crireki = KEIBABOOK_CRIREKI.format(umacd="0000003")
-    client = _Web(
-        _member_pages(
-            {
-                ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-                ("GET", "https://speedkeiba.com/week/sprinters"): _load(
-                    "speedkeiba_article_absent.html"
-                ),
-                ("GET", "https://speedkeiba.com/week/sirius"): _load(
-                    "speedkeiba_article_absent.html"
-                ),
-                ("GET", KEIBABOOK_HORSE_SEARCH): _load("keibabook_search_form.html"),
-                ("POST", KEIBABOOK_HORSE_SEARCH): _load("keibabook_search_multi.html"),
-                ("GET", crireki): _load("keibabook_crireki.html"),
-            }
-        )
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    training = scraper.training_for_horse("シー", birth_date=date(2022, 3, 4), sex="牡")
-    assert training.source == SOURCE_KEIBABOOK_CRIREKI
-    assert training.workouts[1].time == "67.4"
-    assert "99.9" not in _dump(training)
-    assert "2019105283" not in " ".join(url for _method, url in client.calls)
-    search = [data for url, data in client.posted if url == KEIBABOOK_HORSE_SEARCH][0]
-    assert search is not None
-    assert search["bamei"] == "シー"
-    assert search["_token"] == "search-token"
-
-    missed = scraper.training_for_horse("シー", birth_date=date(2019, 1, 1), sex="牡")
-    assert missed.workouts == []
-    assert missed.warning == TRAINING_UMACD_UNMAPPED
-    assert missed.source is None
-    urls = [url for _method, url in client.calls]
-    assert urls.count(crireki) == 1
-
-
-def test_profile_redirect_maps_umacd_only_when_the_printed_birth_date_matches():
-    crireki = KEIBABOOK_CRIREKI.format(umacd="0000003")
-    client = _Web(
-        _member_pages(
-            {
-                ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-                ("GET", "https://speedkeiba.com/week/sprinters"): _load(
-                    "speedkeiba_article_absent.html"
-                ),
-                ("GET", "https://speedkeiba.com/week/sirius"): _load(
-                    "speedkeiba_article_absent.html"
-                ),
-                ("GET", KEIBABOOK_HORSE_SEARCH): _load("keibabook_search_form.html"),
-                ("POST", KEIBABOOK_HORSE_SEARCH): _load("keibabook_horse_profile.html"),
-                ("GET", crireki): _load("keibabook_crireki.html"),
-            }
-        )
-    )
-    scraper = TrainingScraper(http_client=client, credentials=_MEMBER)  # type: ignore[arg-type]
-    training = scraper.training_for_horse("シー", birth_date=date(2022, 3, 4), sex="牡")
-    assert training.source == SOURCE_KEIBABOOK_CRIREKI
-    assert training.summary is not None
-    assert training.summary.arrow == "↗"
-    mismatch = scraper.training_for_horse("シー", birth_date=date(2022, 3, 5), sex="牡")
-    assert mismatch.warning == TRAINING_UMACD_UNMAPPED
-    assert mismatch.workouts == []
-    assert "99.9" not in _dump(training)
-
-
-def test_cookie_session_is_not_treated_as_login_when_logincheck_is_logged_out():
-    client = _Web(
-        {
-            ("POST", KEIBABOOK_LOGINCHECK): _load("keibabook_logincheck_out.html"),
-            ("GET", SPEEDKEIBA_INDEX): _load("speedkeiba_index.html"),
-            ("GET", "https://speedkeiba.com/week/sprinters"): _load(
-                "speedkeiba_article_absent.html"
-            ),
-            ("GET", "https://speedkeiba.com/week/sirius"): _load("speedkeiba_article_absent.html"),
-        }
-    )
+def test_credentials_do_not_open_keibabook_or_speedkeiba():
+    client = _Web({})
     scraper = TrainingScraper(
         http_client=client,  # type: ignore[arg-type]
-        credentials=KeibabookCredentials(cookie="keibabook_session=abc"),
+        credentials=_MEMBER,
     )
     training = scraper.training_for_horse("シー", birth_date=date(2022, 3, 4), sex="牡")
+    assert training.warning == TRAINING_NOT_FETCHED
     assert training.workouts == []
-    assert training.warning == TRAINING_LOGIN_FAILED
-    assert client.headers["Cookie"] == "keibabook_session=abc"
-    assert all(url != KEIBABOOK_LOGIN for _method, url in client.calls)
-    assert all("/crireki" not in url for _method, url in client.calls)
+    chosen = scraper.training_for_race(RACE_ID, "未勝利", ["シー"])
+    assert chosen["シー"].warning == TRAINING_NOT_FETCHED
+    assert client.calls == []
+    assert client.posted == []
 
 
 def test_get_horse_info_passes_birth_date_into_training_lookup():
@@ -852,53 +538,3 @@ def test_get_horse_info_passes_birth_date_into_training_lookup():
     assert "2019105283" not in _dump(horse.training)
 
 
-@pytest.mark.integration
-def test_live_keibabook_clocks_are_copied_from_the_page():
-    import re
-
-    from backend.utils.http_client import HTTPClient
-
-    url = KEIBABOOK_CYOKYO.format(race_id="202604040211")
-    html = HTTPClient(min_request_interval=0.2).get(url, encoding="utf-8")
-    page = parse_keibabook_cyokyo(html)
-    assert page.page_warning is None
-    assert page.by_name
-    for training in page.by_name.values():
-        assert training.source == SOURCE_KEIBABOOK_SMART
-        for workout in training.workouts:
-            if workout.time:
-                assert workout.time in html
-            for split in workout.splits:
-                assert split.time in html
-        dumped = _dump(training)
-        assert not re.search(r"単勝|人気", dumped)
-
-
-@pytest.mark.integration
-def test_live_anonymous_history_stays_locked_and_shutuba_links_are_real():
-    """Network check. Anonymous crireki has no clocks. Shutuba links supply umacd."""
-    from backend.scrapers.training_scraper import name_key
-    from backend.utils.http_client import HTTPClient
-
-    client = HTTPClient(min_request_interval=0.2)
-    try:
-        check = client.post(KEIBABOOK_LOGINCHECK, data={"motourl": "/"}, encoding="utf-8")
-        assert "ログインしていない" in check
-        history = client.get(KEIBABOOK_CRIREKI.format(umacd="0952386"), encoding="utf-8")
-        parsed = parse_keibabook_crireki(history)
-        assert parsed.workouts == []
-        assert parsed.warning == TRAINING_HISTORY_REQUIRES_LOGIN
-        shutuba = client.get(KEIBABOOK_SYUTUBA.format(race_id="202604040211"), encoding="utf-8")
-        mapping = parse_keibabook_syutuba(shutuba)
-        assert mapping[name_key("アドマイヤクワッズ")] == "0952386"
-    finally:
-        client.close()
-
-    creds = credentials_from_env()
-    if not creds.configured:
-        return
-    scraper = TrainingScraper(credentials=creds)
-    try:
-        assert scraper._ensure_login() == "in"
-    finally:
-        scraper.close()

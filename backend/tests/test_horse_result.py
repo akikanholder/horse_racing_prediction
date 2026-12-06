@@ -169,7 +169,9 @@ def test_result_page_fills_name_career_and_near_runs():
     assert RESULT_URL in urls
     assert PROFILE_URL in urls
     result_headers = next(headers for url, headers in client.calls if url == RESULT_URL)
-    assert "Chrome/140" in result_headers["User-Agent"]
+    from backend.utils.host_policy import tool_user_agent
+
+    assert result_headers["User-Agent"] == tool_user_agent()
     assert "text/html" in result_headers["Accept"]
     assert result_headers["Referer"] == PROFILE_URL
 

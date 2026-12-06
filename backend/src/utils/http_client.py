@@ -10,6 +10,13 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from backend.utils.host_policy import (
+    ResponseRefused,
+    host_for_url,
+    retry_after_seconds,
+    tool_user_agent,
+)
+from backend.utils.shared_gate import RequestSpec, SharedGate, active_gate
 from backend.utils.text_encoding import decode_page_bytes
 
 logger = logging.getLogger(__name__)
@@ -23,11 +30,7 @@ class HTTPClient:
     """HTTP client with retry logic and rate limiting."""
 
     DEFAULT_HEADERS = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": tool_user_agent(),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "ja,en-US;q=0.7,en;q=0.3",
         "Accept-Encoding": "gzip, deflate, br",
@@ -42,6 +45,7 @@ class HTTPClient:
         timeout: float = 30.0,
         headers: dict[str, str] | None = None,
         retry_statuses: tuple[int, ...] | None = None,
+        gate: SharedGate | None = None,
     ):
         """Initialize HTTP client.
 
@@ -62,6 +66,8 @@ class HTTPClient:
         self._extra_headers = dict(headers or {})
         self._last_request_time: float = 0
         self._session: requests.Session | None = None
+        self._gate = gate
+        self._success_hook = None
         self.last_response_headers: dict[str, str] = {}
         self.served_cached_copy = False
 
@@ -123,29 +129,18 @@ class HTTPClient:
         Returns:
             Response text content
         """
-        self._wait_for_rate_limit()
+        spec = RequestSpec("GET", url, params=_str_map(params), encoding=encoding)
 
-        session = self._get_session()
-        request_headers = self._headers_for(headers)
-
-        try:
-            logger.debug(f"Requesting: {url}")
-            response = session.get(
-                url,
-                params=params,
-                headers=request_headers,
-                timeout=self.timeout,
+        def send(target: RequestSpec, *, govern: bool) -> str:
+            return self._raw_get(
+                target.url,
+                params=target.params,
+                headers=headers,
+                encoding=target.encoding,
+                govern=govern,
             )
-            response.raise_for_status()
 
-            self._remember_response(response)
-            return _text_from_response(response, encoding)
-
-        except requests.RequestException as e:
-            logger.error(f"Request failed for {url}: {e}")
-            raise
-        finally:
-            self._last_request_time = time.time()
+        return self._dispatch(spec, send)
 
     def post(
         self,
@@ -165,26 +160,87 @@ class HTTPClient:
         Returns:
             Response text content
         """
-        self._wait_for_rate_limit()
+        spec = RequestSpec(
+            "POST",
+            url,
+            data=_str_map(data),
+            encoding=encoding,
+        )
 
+        def send(target: RequestSpec, *, govern: bool) -> str:
+            return self._raw_post(
+                target.url,
+                data=target.data,
+                headers=headers,
+                encoding=target.encoding,
+                govern=govern,
+            )
+
+        return self._dispatch(spec, send)
+
+    def _dispatch(self, spec: RequestSpec, send) -> str:
+        """Governed hosts use the shared gate. Loopback keeps the instance interval."""
+        host_id = host_for_url(spec.url)
+        if host_id is None:
+            self._wait_for_rate_limit()
+            return send(spec, govern=False)
+        gate = self._gate if self._gate is not None else active_gate()
+        return gate.transact(
+            spec,
+            lambda target: send(target, govern=True),
+            on_success=self._success_hook,
+        )
+
+    def _raw_get(
+        self,
+        url: str,
+        *,
+        params: dict | None,
+        headers: dict | None,
+        encoding: str | None,
+        govern: bool,
+    ) -> str:
         session = self._get_session()
         request_headers = self._headers_for(headers)
-
         try:
-            logger.debug(f"Posting: {url}")
+            logger.debug("Requesting: %s", url)
+            response = session.get(
+                url,
+                params=params,
+                headers=request_headers,
+                timeout=self.timeout,
+            )
+            self._remember_response(response)
+            return _accepted_body(response, encoding, govern=govern)
+        except requests.RequestException as exc:
+            logger.error("Request failed for %s: %s", url, exc)
+            raise
+        finally:
+            self._last_request_time = time.time()
+
+    def _raw_post(
+        self,
+        url: str,
+        *,
+        data: dict | None,
+        headers: dict | None,
+        encoding: str | None,
+        govern: bool,
+    ) -> str:
+        session = self._get_session()
+        request_headers = self._headers_for(headers)
+        try:
+            logger.debug("Posting: %s", url)
             response = session.post(
                 url,
                 data=data,
                 headers=request_headers,
                 timeout=self.timeout,
             )
-            response.raise_for_status()
-
             self._remember_response(response)
-            return _text_from_response(response, encoding)
-
-        except requests.RequestException as e:
-            logger.error(f"Request failed for {url}: {e}")
+            return _accepted_body(response, encoding, govern=govern)
+        except requests.RequestException as exc:
+            logger.error("Request failed for %s: %s", url, exc)
             raise
         finally:
             self._last_request_time = time.time()
@@ -213,6 +269,67 @@ def _text_from_response(response: requests.Response, requested: str | None) -> s
         requested=requested,
         content_type=content_type,
     )
+
+
+def _str_map(bag: dict | None) -> dict[str, str] | None:
+    if not bag:
+        return None
+    return {str(key): str(value) for key, value in bag.items()}
+
+
+def _accepted_body(response: requests.Response, encoding: str | None, *, govern: bool) -> str:
+    """Text from a response. A governed refusal is raised before the body is returned."""
+    body = ""
+    try:
+        body = _text_from_response(response, encoding)
+    except Exception:
+        body = response.text or ""
+    if govern:
+        refused = _refusal(response, body)
+        if refused is not None:
+            raise refused
+    try:
+        response.raise_for_status()
+    except requests.HTTPError:
+        logger.error("Request failed with HTTP %s", response.status_code)
+        raise
+    return body
+
+
+def _refusal(response: requests.Response, body: str) -> ResponseRefused | None:
+    status = response.status_code
+    retry_after = retry_after_seconds(response.headers.get("Retry-After"), time.time())
+    if status == 429:
+        return ResponseRefused(
+            "returned 429",
+            status=429,
+            reason="http_429",
+            retry_after=retry_after,
+        )
+    if status == 401:
+        return ResponseRefused("requires login", status=401, reason="login")
+    if status == 403:
+        reason = _block_reason(body) or "http_403"
+        return ResponseRefused(
+            "returned 403",
+            status=403,
+            reason=reason,
+            retry_after=retry_after,
+        )
+    if status < 400:
+        reason = _block_reason(body)
+        if reason:
+            message = "returned a captcha" if reason == "captcha" else "returned a challenge"
+            if reason == "http_403":
+                message = "returned 403"
+            return ResponseRefused(message, status=None, reason=reason)
+    return None
+
+
+def _block_reason(body: str) -> str | None:
+    from backend.scrapers.page_fallback import page_block_reason
+
+    return page_block_reason(body)
 
 
 class AsyncHTTPClient:
@@ -271,6 +388,8 @@ class AsyncHTTPClient:
         Returns:
             Response text content
         """
+        if host_for_url(url) is not None:
+            return await asyncio.to_thread(self._sync_get, url, params, headers)
         await self._wait_for_rate_limit()
 
         client = await self._get_client()
@@ -299,6 +418,23 @@ class AsyncHTTPClient:
                 await asyncio.sleep(wait_time)
 
         raise RuntimeError("Unexpected end of retry loop")
+
+    def _sync_get(
+        self,
+        url: str,
+        params: dict | None,
+        headers: dict | None,
+    ) -> str:
+        """Governed async calls share the same gate as the sync client."""
+        client = HTTPClient(
+            max_retries=self.max_retries,
+            backoff_factor=self.backoff_factor,
+            timeout=self.timeout,
+        )
+        try:
+            return client.get(url, params=params, headers=headers)
+        finally:
+            client.close()
 
     async def close(self) -> None:
         """Close the async client."""
