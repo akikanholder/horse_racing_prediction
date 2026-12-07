@@ -76,12 +76,13 @@ class RaceTrendService:
     def _list(self, day: date) -> Sequence[Race]:
         if self._list_races is not None:
             return self._list_races(day)
-        return self._historical.netkeiba.get_races_by_date(day)
+        return self._historical.results.list_races(day)
 
     def _lookup_pedigree(self, horse_id: str) -> Pedigree:
         if self._pedigree_lookup is not None:
             return self._pedigree_lookup(horse_id)
-        return self._historical.netkeiba.get_pedigree(horse_id)
+        del horse_id
+        return Pedigree(warning="pedigree not on the race card until the JRA horse page is added")
 
     def close(self) -> None:
         if self._owns:

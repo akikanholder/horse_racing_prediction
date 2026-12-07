@@ -110,7 +110,7 @@ python -m backend.cli odds 202605030811 --bet-types win --prefer yoso --json
 
 ## 南関（NAR、大井・川崎・船橋・浦和）
 
-対象は https://nar.netkeiba.com だけ。nankankeiba.com は取らない。ログインは要らない。資格情報もクッキーも足さない。
+南関の取得は削除した。南関形の race id は未対応を返し、ネットには出ない。`--circuit nar` は選べない。NAR 公式への切り替えは別計画。PR #42 の南関出馬表・馬場・確定結果は、この PR では使えなくなる。
 
 race_id は `年4桁 + 場コード2桁 + 月日4桁 + レース番号2桁`。例: `202645111011` は 2026年、場 45（川崎）、11月10日、11R。回次は入っていない。川崎の「9回」は id の不一致にしない。JRA の `年+場+回+日+レース`（場 01–10、回は 1–6）はそのまま。
 
@@ -132,7 +132,7 @@ python -m backend.cli card 202645111011 --circuit nar --fetch-mode html --json
 
 `--circuit` は `auto`（既定）、`jra`、`nar`。`auto` は上の形の id を南関とみなす。`jra` は今までの中央の経路。`track` は `--race-id` が南関のとき、または `--circuit nar` のとき、キー `nar` の `TrackInfo`。場名だけ（`--venue 川崎`）で race_id が無いときは取りにいかず、warning `NAR track condition needs a race_id`。
 
-出馬表は `https://nar.netkeiba.com/race/shutuba.html?race_id=`。結果は `https://nar.netkeiba.com/race/result.html?race_id=`。馬場はレース見出しの `馬場:`（例: `馬場:不`）。`track_condition` は 良/稍重/重/不良。`不` は `不良`。印字は `track_condition_raw`。`source` は `nar_html`（ブラウザが文書を返したときは `headless`）。`fetched_at` と馬場の `track_condition_fetched_at` は `+09:00`。夜の発走（川崎11R の `20:15発走`）は `20:15+09:00`。日付は見出しの開催日で、発走が 20時を超えても翌日にしない。クラス記号は欄から取る。`サラ系一般 B3` なら `race_class` は `B3`、`race_class_raw` は欄の全文。記号の後ろの注記は全部残す。`C3(一)(二)`、`C1 選抜`、`C2三`、`B2B3`、`選抜`、`OP`、`新馬`。レース名からは作らない。グレード印（`OP`、`Jpn1`）は出馬表も結果も `race_grade`。結果のレース名は `div.RaceName`。結果の `馬体重` は `horse_weight`、増減は `horse_weight_diff`、印字は `horse_weight_raw`。空欄と取消は null。数字にならない印字は null と `horse weight was not a number`。南関以外の地方場（門別 30、園田 50 など）は `unsupported NAR venue` で取りにいかない。オッズ、過去走、調教、馬の近走に南関 id を渡すと `NAR race id is not supported by this command`。403 と 429 は `Retry-After` があっても再試行せず、止まった出馬表・結果・馬場は `blocked_reason` と `http_status` を付けて CLI は終了コード 1。馬場は返したソースが全部止まったときだけ 1。
+出馬表は `https://nar.netkeiba.com/race/shutuba.html?race_id=`。結果は `https://nar.netkeiba.com/race/result.html?race_id=`。馬場はレース見出しの `馬場:`（例: `馬場:不`）。`track_condition` は 良/稍重/重/不良。`不` は `不良`。印字は `track_condition_raw`。`source` は `nar_html`（ブラウザが文書を返したときは `headless`）。`fetched_at` と馬場の `track_condition_fetched_at` は `+09:00`。夜の発走（川崎11R の `20:15発走`）は `20:15+09:00`。日付は見出しの開催日で、発走が 20時を超えても翌日にしない。クラス記号は欄から取る。`サラ系一般 B3` なら `race_class` は `B3`、`race_class_raw` は欄の全文。記号の後ろの注記は全部残す。`C3(一)(二)`、`C1 選抜`、`C2三`、`B2B3`、`選抜`、`OP`、`新馬`。レース名からは作らない。グレード印（`OP`、`Jpn1`）は出馬表も結果も `race_grade`。結果のレース名は `div.RaceName`。結果の `馬体重` は `horse_weight`、増減は `horse_weight_diff`、印字は `horse_weight_raw`。空欄と取消は null。数字にならない印字は null と `horse weight was not a number`。南関以外の地方場（門別 30、園田 50 など）は `unsupported NAR venue` で取りにいかない。オッズ、過去走、調教、馬の近走に南関 id を渡すと `NAR race id is not supported by this command`。JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分で最大5回開き直す。401（ログイン画面）は再試行しない。止まった出馬表・結果・馬場は `blocked_reason` と `http_status` を付けて CLI は終了コード 1。馬場は返したソースが全部止まったときだけ 1。
 
 払戻は単勝、複勝、ワイド、馬連、3連複。表が同じ `Payout_Detail_Table` なら枠連、枠単、馬単、3連単も載せる。金額が無い行は作らない。JRA の accessD、当日の内外・ペース、公式払戻の突き合わせは南関ではしない。`track_bias` の内外とペースは null。warning は `day-of inside/outside and pace bias are not published for NAR`。クッション値と含水率は見出しに無いので null。warning は `NAR race header does not publish cushion or moisture`。
 
@@ -684,11 +684,11 @@ CLI は `trends <開催日> <競馬場>` も受け付ける。`--date` と `--ve
 | オプション | 既定 | 意味 |
 |---|---|---|
 | `--timeout` | 20 | 1リクエストの秒数。403 を避けるための短縮ではない |
-| `--retries` | 2 | タイムアウト、5xx、接続断だけ、間隔を広げてやり直す。403、429、captcha、チャレンジ、ログインはやり直さない |
+| `--retries` | 2 | タイムアウト、5xx、接続断だけ、この回数やり直す。JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分の間隔で最大5回、同じリクエストを開き直す。5回失敗したらサイト全体を停止し、`host-state resume <host> --confirm` まで再開しない。JRA以外（netkeiba を含む）は初回で停止。401（ログイン画面）は再試行しない。User-Agent の差し替えや captcha の解決はしない |
 | `--concurrency` | 1 | 同時に進めるレース数の上限。1 から 4。共有の HTTP セッションなので取得は 1 本ずつ |
 | `--time-budget` | なし | 全体の秒数。超えたら、取り終えたレースの集計を返し、残りは `trend time budget exhausted after {秒}s`。失敗で全体を捨てない |
 
-1レースがタイムアウトなどで落ちても、そのレースは `transient fetch failed` として残し、あとのレースは続ける。403 とログインはそこで止め、再試行しない。429 も再試行しない。レート制限なので `warning` は `stopped at {race_id}: http_429` で、そのレースより後は開かない。
+1レースがタイムアウトなどで落ちても、そのレースは `transient fetch failed` として残し、あとのレースは続ける。JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分で最大5回開き直す。5回失敗したらサイト全体を停止する。401（ログイン画面）は再試行しない。
 
 | クエリ | 意味 |
 |---|---|

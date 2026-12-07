@@ -23,13 +23,17 @@ EV（競馬予想）が CLI と HTTP JSON を読む契約は [docs/ev-contract.m
   - クッション値
   - 含水率（ゴール前、4コーナー）
   - 週間天候・芝丈・使用コース
-- **netkeiba** (https://race.netkeiba.com/top)
-  - 詳細なレース情報
-  - 出馬表（出走馬リスト）
-  - レース結果
-  - 競走馬の詳細情報（血統、過去成績、調教など）
-- **netkeiba馬場情報** (https://race.netkeiba.com/race/track.html)
-  - 馬場状態、クッション値、含水率
+- **JRAレース結果** (https://www.jra.go.jp/JRADB/accessS.html)
+  - 着順、通過順、上り、馬体重、払戻、ハロンタイム
+  - 結果メニューに並ぶ開催まで。それより前は `history_beyond_menu_unavailable`
+- **JRAオッズ** (https://www.jra.go.jp/JRADB/accessO.html)
+  - 単勝・複勝、馬連、ワイド、3連複。券種ごとに別ページ
+  - 取れないレースは `odds_unavailable`（予想を見送り）
+  - 直近開催より前の最終オッズは `final_odds_unavailable`
+- **netkeiba**
+  - 調教ページだけを後続の PR で接続する。この版では取得しない
+- **南関（NAR）**
+  - 未対応。南関形の race id は未対応を返す。`--circuit nar` は選べない
 
 ### 取得できる情報
 
@@ -45,7 +49,7 @@ EV（競馬予想）が CLI と HTTP JSON を読む契約は [docs/ev-contract.m
    - 血統（父、母、母父）
    - 調教師、馬主
    - 過去の成績
-   - 調教（競馬ブックの調教ページ、または speedkeiba の重賞記事）
+   - 調教は未収集（枠だけ残す。競馬ブックと speedkeiba は使わない）
 
 3. **コース情報** (Course)
    - 競馬場データ（周回距離、直線距離）

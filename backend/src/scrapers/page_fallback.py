@@ -643,7 +643,7 @@ class PageFallback:
         self,
         http_client: object,
         *,
-        site: str = "netkeiba",
+        site: str = "jra",
         headless_render: Callable[[str], str] | Literal["auto", "off"] = "auto",
         url_finder: Callable[[str, str], list[str]] | None = None,
     ):

@@ -306,7 +306,7 @@ async def get_race_trends(
     """人気、馬番、枠、脚質、騎手、父の勝率と回収。
 
     確定かつ complete のレースだけを数える。未確定は races_pending。
-    欠測は null と warning。403 とログイン画面は再試行しない。
+    欠測は null と warning。JRA公式の 403・429・captcha・チャレンジは最大5回開き直す。401（ログイン画面）は再試行しない。
     未確定の result.html はキャッシュから返さない。
     """
     if not race_service:
@@ -886,7 +886,7 @@ def settle_predictions(
     """pending のうち、確定かつ complete のレースだけ result を埋める。
 
     取得は ``GET /api/races/{race_id}/result`` と同じ。1レース1回。
-    未確定は pending のまま報告する。401 / 403 とログインは取り直さない。
+    未確定は pending のまま報告する。JRA公式の 403・429・captcha・チャレンジは最大5回開き直す。401（ログイン画面）は再試行しない。
     """
     if not race_service:
         raise HTTPException(status_code=503, detail="Service not initialized")

@@ -18,7 +18,9 @@ from backend.scrapers.final_odds import (
     final_odds_need_fallback,
     same_site_odds_urls,
 )
+from backend.scrapers.jra_gate import raise_if_gate
 from backend.scrapers.jra_headless import HeadlessTransport
+from backend.scrapers.jra_past_runs import past_starts, pedigree_names, registration_number
 from backend.scrapers.page_cache import bind_page_cache_metadata
 from backend.scrapers.page_fallback import FetchedBody, PageFallback, looks_like_login_wall
 from backend.scrapers.race_ids import page_mismatch_warning
@@ -166,6 +168,13 @@ def _row_in_exclusion_block(row: Tag) -> bool:
             return True
         parent = current.parent
         current = parent if isinstance(parent, Tag) else None
+    table = row.find_parent("table")
+    if isinstance(table, Tag):
+        heading = table.find_previous(["h2", "h3"])
+        if isinstance(heading, Tag):
+            label = heading.get_text(" ", strip=True)
+            if "非抽選" in label or "非当選" in label:
+                return True
     return False
 
 
@@ -216,6 +225,7 @@ class JRAScraper(BaseScraper):
         )
         self.http_client = self._transport  # type: ignore[assignment]
         self._access_d_html: dict[str, str] = {}
+        self._past_parse_note: str | None = None
         self._access_d_source: dict[str, str] = {}
         self._last_doc_source = "jra_html"
         self._headless_render = headless_render
@@ -604,9 +614,8 @@ class JRAScraper(BaseScraper):
         Returns:
             RaceCard or None when the race is not on the current menu.
 
-        Datacenter egress often receives Akamai HTTP 403 from accessD. That is
-        an IP block, not a missing User-Agent. Callers keep the netkeiba card.
-        A residential or real-browser environment may be needed later for jradb.
+        A refusal is left to the shared gate. This method does not switch to a
+        headless browser after accessD is refused, and it does not call netkeiba.
         """
         self._clear_fetch_warning()
         lookup = self._lookup_from_race_id(race_id)
@@ -638,13 +647,10 @@ class JRAScraper(BaseScraper):
                 )
             return self._with_fetch_warning(card)
         except Exception as e:
+            raise_if_gate(e)
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status == 403:
-                logger.warning(
-                    "JRA accessD returned 403 for %s. Datacenter egress is often "
-                    "blocked by Akamai; card merge keeps the netkeiba shutuba.",
-                    race_id,
-                )
+                logger.warning("JRA accessD returned 403 for %s. The card is not fetched again.", race_id)
             else:
                 logger.error("Failed to fetch JRA race card for %s: %s", race_id, e)
             return None
@@ -661,13 +667,10 @@ class JRAScraper(BaseScraper):
         try:
             cname = self._find_race_cname(lookup)
         except Exception as e:
+            raise_if_gate(e)
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status == 403:
-                logger.warning(
-                    "JRA accessD returned 403 while looking up %s. "
-                    "Datacenter egress is often blocked by Akamai.",
-                    race_id,
-                )
+                logger.warning("JRA accessD returned 403 while looking up %s.", race_id)
                 return None, "403"
             logger.warning("accessD lookup failed for %s: %s", race_id, e)
             return None, "fetch_failed"
@@ -676,6 +679,7 @@ class JRAScraper(BaseScraper):
         try:
             return self._fetch_access_d(cname.cname, race_date=lookup.race_date), "ok"
         except Exception as e:
+            raise_if_gate(e)
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status == 403:
                 return None, "403"
@@ -896,12 +900,14 @@ class JRAScraper(BaseScraper):
         try:
             cname = self._find_race_cname(lookup)
         except Exception as exc:
+            raise_if_gate(exc)
             return self._odds_block(exc)
         if cname is None:
             return ScratchPage(None, set(), "JRA odds page was not on the card", False)
         try:
             shutuba = self._fetch_access_d(cname.cname, race_date=lookup.race_date)
         except Exception as exc:
+            raise_if_gate(exc)
             return self._odds_block(exc)
         if looks_like_login_wall(shutuba):
             return ScratchPage(None, set(), JRA_ODDS_LOGIN, True)
@@ -916,6 +922,7 @@ class JRAScraper(BaseScraper):
                 race_date=lookup.race_date,
             )
         except Exception as exc:
+            raise_if_gate(exc)
             blocked = self._odds_block(exc)
             if blocked.blocked:
                 return blocked
@@ -942,6 +949,7 @@ class JRAScraper(BaseScraper):
         try:
             cname = self._find_race_cname(lookup)
         except Exception as exc:
+            raise_if_gate(exc)
             blocked = self._odds_block(exc)
             return PublicOddsPages([], blocked.warning, blocked.blocked)
         if cname is None:
@@ -949,6 +957,7 @@ class JRAScraper(BaseScraper):
         try:
             shutuba = self._fetch_access_d(cname.cname, race_date=lookup.race_date)
         except Exception as exc:
+            raise_if_gate(exc)
             blocked = self._odds_block(exc)
             return PublicOddsPages([], blocked.warning, blocked.blocked)
         if looks_like_login_wall(shutuba):
@@ -964,6 +973,7 @@ class JRAScraper(BaseScraper):
                 race_date=lookup.race_date,
             )
         except Exception as exc:
+            raise_if_gate(exc)
             blocked = self._odds_block(exc)
             return PublicOddsPages([], blocked.warning, blocked.blocked)
         if looks_like_login_wall(odds_html):
@@ -1264,7 +1274,7 @@ class JRAScraper(BaseScraper):
             day_number=race.day_number,
             race_date=race.race_date,
         )
-        warning = join_warnings(post_position_warning(entries), note)
+        warning = join_warnings(post_position_warning(entries), note, self._past_parse_note)
         return RaceCard(race=race, entries=entries, warning=warning)
 
     def _parse_shutuba_race(
@@ -1327,6 +1337,7 @@ class JRAScraper(BaseScraper):
         in the table order.
         """
         entries: list[RaceEntry] = []
+        notes: list[str] = []
         page_source = as_page_source(source)
         rows: list[Tag] = []
         for row in soup.select("table tr"):
@@ -1337,7 +1348,7 @@ class JRAScraper(BaseScraper):
             rows.append(row)
         numbers = self._shutuba_horse_numbers(rows)
         for row, number in zip(rows, numbers, strict=True):
-            entry = self._parse_shutuba_row(
+            entry, note = self._parse_shutuba_row(
                 row,
                 source=page_source,
                 fetched_at=fetched_at,
@@ -1345,6 +1356,9 @@ class JRAScraper(BaseScraper):
             )
             if entry is not None:
                 entries.append(entry)
+            if note:
+                notes.append(note)
+        self._past_parse_note = join_warnings(*notes)
         return entries
 
     def _shutuba_horse_numbers(self, rows: list[Tag]) -> list[int | None]:
@@ -1390,7 +1404,7 @@ class JRAScraper(BaseScraper):
         source: str,
         fetched_at: datetime,
         horse_number: int | None = None,
-    ) -> RaceEntry | None:
+    ) -> tuple[RaceEntry | None, str | None]:
         """Parse one starter row."""
         bracket_number = self._bracket_number(row.select_one("td.waku"))
         if horse_number is None:
@@ -1398,19 +1412,19 @@ class JRAScraper(BaseScraper):
         horse_cell = row.select_one("td.horse")
         jockey_cell = row.select_one("td.jockey")
         if horse_cell is None:
-            return None
+            return None, None
         number_text = compact(self._cell_text(row, "td.num"))
         if horse_number is None and status_from_token(number_text) is not None:
-            return None
+            return None, None
         if bracket_number is None and horse_number is None and jockey_cell is None:
             name_probe = horse_cell.select_one(".name")
             if name_probe is None or not self.clean_text(name_probe.get_text()):
-                return None
+                return None, None
 
         name_node = horse_cell.select_one(".name")
         horse_name = self.clean_text(name_node.get_text(" ", strip=True) if name_node else "")
         if not horse_name:
-            return None
+            return None, None
 
         sex, age = self._parse_sex_age(
             self._node_text(jockey_cell.select_one("p.age")) if jockey_cell is not None else ""
@@ -1419,11 +1433,22 @@ class JRAScraper(BaseScraper):
         printed = row_status(row)
         status = printed[0] if printed is not None else "entered"
         status_label = printed[1] if printed is not None else None
+        name_link = name_node.find("a") if name_node is not None else None
+        horse_href = ""
+        if isinstance(name_link, Tag):
+            horse_href = str(name_link.get("href") or "")
+        sire_name, dam_name, damsire_name = pedigree_names(horse_cell)
+        starts, past_warning = past_starts(row)
         return RaceEntry(
             bracket_number=bracket_number,
             horse_number=horse_number,
             horse_name=horse_name,
+            horse_id=registration_number(horse_href),
             sex=sex,
+            sire_name=sire_name,
+            dam_name=dam_name,
+            damsire_name=damsire_name,
+            past_starts=starts,
             age=age,
             weight=self.extract_float(
                 self._node_text(jockey_cell.select_one("p.weight")) if jockey_cell is not None else ""
@@ -1441,7 +1466,7 @@ class JRAScraper(BaseScraper):
             status_label=status_label,
             source=as_page_source(source),
             fetched_at=fetched_at,
-        )
+        ), past_warning
 
     def _venue_name(self, venue_code: str) -> str:
         """Return the Japanese venue name for a code."""

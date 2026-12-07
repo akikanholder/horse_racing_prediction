@@ -1,4 +1,4 @@
-"""Cross-check netkeiba payouts against the public JRA payout list.
+"""Cross-check accessS payouts against the public JRA accessH list.
 
 The menu cname is the one printed on the JRA keiba page (``doAction`` for
 払戻金). Checksums are copied from that page. A 403 or a login wall stops the
@@ -112,7 +112,7 @@ def cross_check_payouts(
 ) -> PayoutCheck:
     """Return a payout warning, any 返還 block, and the JRA source token.
 
-    ``payouts`` is the netkeiba list. This function does not invent prices.
+    ``payouts`` is the accessS list. This function does not invent prices.
     Several rows of one bet type are kept. A missing popularity on one side,
     and a popularity that differs while the combination and yen match, are not
     mismatches. JRA's popularity is returned for the caller to record. ``None``
@@ -525,7 +525,7 @@ def _compare(
     only_jra.sort(key=_ticket_order)
     parts: list[str] = []
     if only_net:
-        parts.append("netkeibaのみ: " + "、".join(_fmt(ticket) for ticket in only_net))
+        parts.append("結果ページのみ: " + "、".join(_fmt(ticket) for ticket in only_net))
     if only_jra:
         parts.append("JRAのみ: " + "、".join(_fmt(ticket) for ticket in only_jra))
     warning = f"{JRA_PAYOUT_MISMATCH}: " + "; ".join(parts) if parts else None
@@ -544,7 +544,7 @@ def format_popularity_note(notes: tuple[PopularityNote, ...] | list[PopularityNo
     body = "、".join(
         (
             f"{note.bet_type} {note.combination} {note.payout}円 "
-            f"netkeiba {note.netkeiba}人気, JRA {note.official}人気"
+            f"結果ページ {note.netkeiba}人気, JRA {note.official}人気"
         )
         for note in printed
     )

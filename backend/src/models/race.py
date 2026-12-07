@@ -51,7 +51,7 @@ class TrackBias(BaseModel):
         description=(
             "accessD または馬場情報の取得を止めた理由。"
             "ラベルが別の公開 JRA ページから取れたときは null。403 本文からは作らない。"
-            "429 はレート制限で、取り直さない"
+            "JRA公式の 403・429・captcha・チャレンジは最大5回開き直す。401（ログイン画面）は再試行しない"
         ),
     )
     warning: str | None = Field(
@@ -129,8 +129,18 @@ class RaceEntry(BaseModel):
         ge=1,
     )
     horse_name: str = Field(..., description="馬名")
-    horse_id: str | None = Field(None, description="馬ID")
+    horse_id: str | None = Field(
+        None,
+        description="JRA の10桁登録番号。出馬表の馬名リンク accessU から取る。リンクが無いときは null",
+    )
     sex: str | None = Field(None, description="性別 (牡/牝/セ)")
+    sire_name: str | None = Field(None, description="父。出馬表の血統欄。無いときは null")
+    dam_name: str | None = Field(None, description="母。出馬表の血統欄。無いときは null")
+    damsire_name: str | None = Field(None, description="母の父。出馬表の血統欄。無いときは null")
+    past_starts: list["CardPastStart"] = Field(
+        default_factory=list,
+        description="出馬表の馬柱。前走から4走前まで。空のセルは入れない。5走より前はここには無い",
+    )
     age: int | None = Field(None, description="馬齢")
     weight: float | None = Field(None, description="斤量")
     jockey_name: str | None = Field(None, description="騎手名")
@@ -161,6 +171,32 @@ class RaceEntry(BaseModel):
         ),
     )
     fetched_at: datetime | None = Field(None, description="この区分を得た時刻")
+
+
+class CardPastStart(BaseModel):
+    """One earlier start printed on the JRA shutuba 馬柱. Empty cells are omitted."""
+
+    race_date: date | None = Field(None, description="その走の日付。読めなければ null")
+    venue: str | None = Field(None, description="競馬場")
+    race_name: str | None = Field(None, description="レース名")
+    rank: int | None = Field(None, description="着順。取消などは null")
+    entry_count: int | None = Field(None, description="頭数")
+    horse_number: int | None = Field(None, description="馬番")
+    popularity: int | None = Field(None, description="人気")
+    jockey_name: str | None = Field(None, description="騎手")
+    weight: float | None = Field(None, description="斤量")
+    distance: int | None = Field(None, description="距離 (m)")
+    track_type: str | None = Field(None, description="芝 / ダート / 障害")
+    track_condition: str | None = Field(None, description="馬場状態")
+    finish_time: str | None = Field(None, description="タイム")
+    horse_weight: int | None = Field(None, description="馬体重")
+    passing_order: str | None = Field(None, description="通過順。コーナーの数字をハイフンでつなぐ")
+    last_3f: float | None = Field(None, description="上り3F")
+    margin: str | None = Field(None, description="1着馬との着差")
+    winner_name: str | None = Field(None, description="1着馬。自分が1着のときは null")
+
+
+RaceEntry.model_rebuild()
 
 
 class RaceResult(BaseModel):
@@ -304,7 +340,15 @@ ResultRunnerStatus = Literal[
     "unknown",
 ]
 ResultPhase = Literal["provisional", "confirmed"]
-ResultSource = Literal["netkeiba_html", "netkeiba_js", "nar_html", "nar_js", "headless"]
+ResultSource = Literal[
+    "jra_html",
+    "jra_js",
+    "headless",
+    "netkeiba_html",
+    "netkeiba_js",
+    "nar_html",
+    "nar_js",
+]
 _NON_FINISH = frozenset({"scratched", "excluded", "did_not_finish", "disqualified"})
 
 
@@ -351,7 +395,7 @@ class SettledFinisher(BaseModel):
     )
     source: ResultSource | None = Field(
         None,
-        description="この行を得た方法。netkeiba_html / netkeiba_js / nar_html / nar_js / headless",
+        description="この行を得た方法。jra_html / jra_js / headless。以前の値は保存済みレコード用",
     )
     fetched_at: datetime | None = Field(None, description="この行を得た時刻")
 
@@ -443,6 +487,10 @@ class SettledRaceResult(BaseModel):
         description="グレード印字。OP、Jpn1 など。出馬表と同じ見出しの印。無ければ null",
     )
     entry_count: int | None = Field(None, description="ページの N頭。印字が無ければ null")
+    race_furlongs: str | None = Field(None, description="ハロンタイムの印字。無ければ null")
+    race_last_3f: str | None = Field(None, description="レース全体の上り3F。馬ごとの推定上りとは別")
+    race_last_4f: str | None = Field(None, description="レース全体の上り4F")
+    corner_passage: str | None = Field(None, description="コーナー通過順位の表の印字")
     fetched_at: datetime = Field(
         ...,
         description="取得日時。呼び出し側が時刻を渡さないときは Asia/Tokyo（+09:00）",
@@ -463,14 +511,14 @@ class SettledRaceResult(BaseModel):
         description=(
             "取得を止めた理由。captcha / challenge / login / http_403 / http_429。"
             "止まっていないときは null。http_status は実レスポンスのときだけ。"
-            "429 は取り直さない"
+            "JRA公式の 429 は最大5回開き直す。401（ログイン画面）は再試行しない"
         ),
     )
     source: str | None = Field(
         None,
         description=(
-            "着順を得た方法。netkeiba_html / netkeiba_js / nar_html / nar_js / headless。"
-            "混ざるときは netkeiba_html+netkeiba_js のように足す"
+            "着順を得た方法。jra_html / headless。"
+            "払戻の照合を足したときは jra_html+jra_html のようには重ねない"
         ),
     )
     complete: bool = Field(

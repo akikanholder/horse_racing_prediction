@@ -9,7 +9,6 @@ from backend.scrapers.jra_payout import (
     cross_check_payouts,
 )
 from backend.scrapers.jra_scraper import JRAScraper
-from backend.scrapers.netkeiba_scraper import _merge_refunds
 from backend.scrapers.page_fallback import (
     HEADLESS_UNAVAILABLE,
     AccessBlocked,
@@ -168,16 +167,3 @@ def test_payout_403_from_the_browser_does_not_fall_back() -> None:
     assert checked.login_required is False
     assert calls == []
 
-
-def test_refund_only_headless_rows_keep_that_source() -> None:
-    merged, warning = _merge_refunds(
-        None,
-        [OfficialRefund(horse_numbers=(2,), bet_types=("単勝",), bracket_numbers=None)],
-        datetime(2026, 10, 12, 16, 0),
-        jra_source="headless",
-    )
-
-    assert warning is None
-    assert merged is not None
-    assert merged[0].source == "headless"
-    assert merged[0].horse_numbers == [2]
