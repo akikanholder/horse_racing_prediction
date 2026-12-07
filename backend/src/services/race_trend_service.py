@@ -358,6 +358,9 @@ def previous_meeting_date(
                 return None, "race list returned 403", True
             return None, "race list requires login", True
         except Exception as exc:
+            from backend.scrapers.jra_gate import raise_if_gate
+
+            raise_if_gate(exc)
             status = getattr(getattr(exc, "response", None), "status_code", None)
             logger.warning("Race list failed for %s: %s", day, exc)
             if status == 403:

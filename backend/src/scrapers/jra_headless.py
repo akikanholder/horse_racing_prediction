@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from backend.scrapers.jra_gate import GATE_EXCEPTIONS
 from backend.scrapers.page_fallback import (
     HEADLESS_UNAVAILABLE,
     PAGE_FORBIDDEN,
@@ -175,13 +176,16 @@ class HeadlessSession:
             raise AccessBlocked(
                 refused.status,
                 str(refused),
-                reason=refused.reason if refused.reason in {
+                reason=refused.reason
+                if refused.reason
+                in {
                     "captcha",
                     "challenge",
                     "login",
                     "http_403",
                     "http_429",
-                } else "http_403",
+                }
+                else "http_403",
                 retry_after=refused.retry_after,
                 host=host_for_url(url) if host_for_url(url) else None,
             ) from refused
@@ -337,6 +341,8 @@ class HeadlessTransport:
             if self._mode() == "headless":
                 self._note(HEADLESS_UNAVAILABLE)
             return self._inner_call(method, url, **kwargs)
+        except GATE_EXCEPTIONS:
+            raise
         except Exception as exc:
             logger.warning("Headless fetch failed for %s: %s", url, exc)
             self.used_headless = False

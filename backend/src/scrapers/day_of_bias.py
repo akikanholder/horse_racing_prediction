@@ -237,6 +237,9 @@ class DayOfBiasClient:
                     url, encoding=BABA_ENCODING, headers=dict(FRESH_REQUEST_HEADERS)
                 )
             except Exception as e:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(e)
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 if status == 403:
                     saw_403 = True

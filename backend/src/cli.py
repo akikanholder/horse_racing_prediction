@@ -123,7 +123,9 @@ def _track_stopped(results: dict[str, Any]) -> None:
     refused = {"captcha", "challenge", "login", "http_403", "http_429"}
 
     def stopped(info: Any) -> bool:
-        return getattr(info, "blocked_reason", None) in refused or getattr(info, "http_status", None) in {
+        return getattr(info, "blocked_reason", None) in refused or getattr(
+            info, "http_status", None
+        ) in {
             401,
             403,
             429,
@@ -555,7 +557,9 @@ def cmd_track(args):
         going = course.condition.value if course is not None else "不明"
         print(f"[nar] {place} 天候: {info.weather.value} 馬場: {going}")
         if info.post_time:
-            print(f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})")
+            print(
+                f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})"
+            )
         if info.warning:
             print(f"  警告: {info.warning}")
         _exit_if_blocked(info)
@@ -1262,7 +1266,10 @@ def _fetch_final_win_odds(args, race_ids: list[str]) -> FinalWinOdds:
         for index, race_id in enumerate(race_ids):
             try:
                 settled = service.get_settled_race_result(race_id)
-            except Exception:
+            except Exception as exc:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(exc)
                 logger.exception("final win odds fetch failed for %s", race_id)
                 bundle.race_warning[race_id] = f"final win odds fetch failed for {race_id}"
                 continue
@@ -1420,13 +1427,7 @@ def cmd_host_state_history(args: Any) -> None:
         print("記録はありません")
         return
     for row in rows:
-        print(
-            " ".join(
-                f"{key}={value}"
-                for key, value in row.items()
-                if value is not None
-            )
-        )
+        print(" ".join(f"{key}={value}" for key, value in row.items() if value is not None))
 
 
 def cmd_venues(args):

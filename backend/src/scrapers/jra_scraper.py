@@ -173,7 +173,10 @@ def _row_in_exclusion_block(row: Tag) -> bool:
         heading = table.find_previous(["h2", "h3"])
         if isinstance(heading, Tag):
             label = heading.get_text(" ", strip=True)
-            if "非抽選" in label or "非当選" in label:
+            # The heading belongs to this table only when no earlier table
+            # sits between them. A 非抽選 block above the starter table must
+            # not mark the starter rows as excluded.
+            if ("非抽選" in label or "非当選" in label) and heading.find_next("table") is table:
                 return True
     return False
 
@@ -504,6 +507,7 @@ class JRAScraper(BaseScraper):
             )
 
         except Exception as e:
+            raise_if_gate(e)
             logger.warning(f"Failed to get course conditions for {venue}: {e}")
             return None
 

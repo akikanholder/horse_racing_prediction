@@ -350,6 +350,9 @@ class CsvExportService:
             try:
                 detail: Horse | None = self.race_service.get_horse_info(horse_id)
             except Exception as e:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(e)
                 warnings.append(f"競走馬 {horse_id} の詳細取得に失敗しました: {e}")
                 continue
             if not detail:
@@ -366,14 +369,15 @@ class CsvExportService:
         try:
             course = self.race_service.get_course_info(venue_name)
         except Exception as e:
+            from backend.scrapers.jra_gate import raise_if_gate
+
+            raise_if_gate(e)
             return [], [f"{venue_name}: コース情報の取得に失敗しました: {e}"]
         if course is None:
             return [], [f"{venue_name}: コース情報を取得できませんでした"]
         return [_course_row(course)], []
 
-    def _track_rows(
-        self, venue_name: str, target_date: date
-    ) -> tuple[list[dict], list[str]]:
+    def _track_rows(self, venue_name: str, target_date: date) -> tuple[list[dict], list[str]]:
         if self.track_info_service is None:
             return [], [f"{venue_name}: 馬場情報サービスが未設定です"]
         try:
@@ -383,6 +387,9 @@ class CsvExportService:
                 merge=True,
             )
         except Exception as e:
+            from backend.scrapers.jra_gate import raise_if_gate
+
+            raise_if_gate(e)
             return [], [f"{venue_name}: 馬場情報の取得に失敗しました: {e}"]
         usable = [info for info in tracks.values() if info.racecourse]
         if not usable:

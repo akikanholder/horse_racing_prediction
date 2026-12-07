@@ -135,6 +135,9 @@ def cross_check_payouts(
         try:
             index = _post(poster, PAYOUT_INDEX_CNAME)
         except Exception as exc:
+            from backend.scrapers.jra_gate import raise_if_gate
+
+            raise_if_gate(exc)
             logger.warning("JRA payout index was not reachable: %s", exc)
             return _failure_check(exc, extra(), source_of())
         cname = _meeting_cname(index, key)
@@ -143,6 +146,9 @@ def cross_check_payouts(
         try:
             day_html = _post(poster, cname)
         except Exception as exc:
+            from backend.scrapers.jra_gate import raise_if_gate
+
+            raise_if_gate(exc)
             logger.warning("JRA payout day page was not reachable: %s", exc)
             return _failure_check(exc, extra(), source_of())
         refunds = _race_refunds(day_html, key.race_number)
@@ -215,6 +221,9 @@ def _payout_poster(
                 if fetch_mode == "headless" and HEADLESS_UNAVAILABLE not in notes:
                     notes.append(HEADLESS_UNAVAILABLE)
             except Exception as exc:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(exc)
                 logger.warning("Headless JRA payout fetch failed: %s", exc)
                 if fetch_mode == "headless" and HEADLESS_RENDER_FAILED not in notes:
                     notes.append(HEADLESS_RENDER_FAILED)

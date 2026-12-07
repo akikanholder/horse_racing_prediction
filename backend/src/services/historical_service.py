@@ -449,6 +449,7 @@ class HistoricalService:
                 record, blocked = self._one(race_id, fetched_at)
                 return record, blocked, False
             except Exception as exc:
+                raise_if_gate(exc)
                 if _rate_limited(exc):
                     return _failed_race(race_id, fetched_at, "http_429"), True, False
                 if not _transient_failure(exc):
