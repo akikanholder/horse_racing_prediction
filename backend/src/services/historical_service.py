@@ -1,8 +1,8 @@
 """Collect past JRA flat races for an EV backtest.
 
-One race, or a date span fetched one race at a time. JRA is preferred for
-final odds, then a netkeiba post-race payload, then win odds printed on the
-result page. Live odds are never stored as final.
+One race, or a date span fetched one race at a time. Results come from JRA
+accessS. Final odds come from the recent accessO menu only. Older odds are
+``final_odds_unavailable``. Payouts stay on the result page.
 """
 
 from __future__ import annotations
@@ -16,8 +16,6 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-import requests
-
 from backend.models.historical import (
     HISTORICAL_REQUEST_DELAY,
     HISTORICAL_START,
@@ -26,26 +24,16 @@ from backend.models.historical import (
     HistoricalExport,
     HistoricalRace,
 )
-from backend.models.odds import ODDS_ENCODING, BetType, NonRunner, OddsQuote, RaceOdds
+from backend.models.odds import BetType, NonRunner, OddsQuote
 from backend.models.race import Race, SettledRaceResult
 from backend.scrapers.final_odds import (
     FINAL_ODDS_NOT_CONFIRMED,
-    FinalOddsParse,
-    label_final_market_quote,
-    missing_market_warning,
     non_runners_from_finishers,
-    parse_confirmed_odds,
-    quotes_from_settled_win,
-    result_is_post_race,
 )
+from backend.scrapers.jra_gate import raise_if_gate
 from backend.scrapers.jra_headless import close_shared
-from backend.scrapers.jra_scraper import JRAScraper
-from backend.scrapers.netkeiba_odds_scraper import NetkeibaOddsScraper
-from backend.scrapers.netkeiba_scraper import (
-    RACE_RESULT_FORBIDDEN,
-    RACE_RESULT_LOGIN,
-    NetkeibaScraper,
-)
+from backend.scrapers.jra_odds import FINAL_ODDS_UNAVAILABLE, JRAOddsScraper
+from backend.scrapers.jra_results import HISTORY_BEYOND_MENU, JRAResultScraper
 from backend.scrapers.page_cache import CachingHTTPClient, default_page_cache_dir
 from backend.scrapers.page_fallback import AccessBlocked
 from backend.scrapers.runner_status import flag_quotes, join_warnings, merge_non_runners
@@ -53,7 +41,7 @@ from backend.utils.date_utils import tokyo_now
 
 logger = logging.getLogger(__name__)
 
-RESULT_URL = "https://race.netkeiba.com/race/result.html"
+RESULT_URL = "https://www.jra.go.jp/JRADB/accessS.html"
 _FLAT_SURFACES = frozenset({"芝", "ダート"})
 _POST_BET_TYPES: tuple[BetType, ...] = ("win", "place", "wide", "umaren", "sanrenpuku")
 _RUNNER_FIELDS = [
@@ -90,49 +78,45 @@ _PAYOUT_NAMES = {
 
 
 class HistoricalService:
-    """Read historical races through the public JRA then netkeiba pages."""
+    """Read historical races from JRA accessS and recent accessO pages."""
 
     def __init__(
         self,
         *,
-        netkeiba: NetkeibaScraper | None = None,
-        jra: JRAScraper | None = None,
-        odds: NetkeibaOddsScraper | None = None,
+        results: JRAResultScraper | None = None,
+        odds: JRAOddsScraper | None = None,
         cache_dir: Path | None = None,
         delay_seconds: float = HISTORICAL_REQUEST_DELAY,
         sleeper: Callable[[float], None] = time.sleep,
         headless_render: Literal["auto", "off"] = "auto",
         fetch_mode: Literal["html", "headless", "auto"] = "html",
     ):
+        del headless_render, fetch_mode
         self.delay_seconds = delay_seconds
         self._sleeper = sleeper
         self._race_retries = 0
         self._keep_partial = False
         self._concurrency = 1
-        self._owns_clients = netkeiba is None and jra is None and odds is None
+        self._owns_clients = results is None and odds is None
         self.http: CachingHTTPClient | None = None
         if self._owns_clients:
             self.http = CachingHTTPClient(
                 cache_dir or default_page_cache_dir(),
                 min_request_interval=delay_seconds,
             )
-            self.netkeiba = NetkeibaScraper(self.http, headless_render=headless_render)
-            self.netkeiba.fetch_mode = fetch_mode
-            self.jra = JRAScraper(self.http, headless_render=headless_render, fetch_mode=fetch_mode)
-            self.odds = NetkeibaOddsScraper(self.http)
+            self.results = JRAResultScraper(self.http)
+            self.odds = JRAOddsScraper(self.http)
         else:
-            if netkeiba is None or jra is None or odds is None:
-                raise ValueError("netkeiba, jra, and odds are passed together")
-            self.netkeiba = netkeiba
-            self.jra = jra
+            if results is None or odds is None:
+                raise ValueError("results and odds are passed together")
+            self.results = results
             self.odds = odds
 
     def close(self) -> None:
         """Close clients this service constructed."""
         if not self._owns_clients:
             return
-        self.netkeiba.close()
-        self.jra.close()
+        self.results.close()
         self.odds.close()
         if self.http is not None:
             self.http.close()
@@ -263,8 +247,9 @@ class HistoricalService:
         day = start
         while day <= end:
             try:
-                listed = self.netkeiba.get_races_by_date(day)
+                listed = self.results.list_races(day)
             except Exception as exc:
+                raise_if_gate(exc)
                 if _rate_limited(exc):
                     logger.warning("Race list rate limited for %s: %s", day, exc)
                     notes.append("race list returned 429")
@@ -445,7 +430,7 @@ class HistoricalService:
 
         limit = require_finite_seconds(seconds, "timeout")
         clients = [self.http]
-        for scraper in (self.netkeiba, self.jra, self.odds):
+        for scraper in (self.results, self.odds):
             clients.append(getattr(scraper, "http_client", None))
         for client in clients:
             if client is not None and hasattr(client, "timeout"):
@@ -464,6 +449,7 @@ class HistoricalService:
                 record, blocked = self._one(race_id, fetched_at)
                 return record, blocked, False
             except Exception as exc:
+                raise_if_gate(exc)
                 if _rate_limited(exc):
                     return _failed_race(race_id, fetched_at, "http_429"), True, False
                 if not _transient_failure(exc):
@@ -480,7 +466,7 @@ class HistoricalService:
 
     def _one(self, race_id: str, fetched_at: datetime) -> tuple[HistoricalRace, bool]:
         stamped = self._cached_stamp(race_id) or fetched_at
-        settled = self.netkeiba.get_settled_race_result(race_id, fetched_at=stamped)
+        settled = self.results.get_settled_race_result(race_id, fetched_at=stamped)
         blocked = _is_result_block(settled.warning)
         if blocked:
             final_quotes = None
@@ -552,109 +538,26 @@ class HistoricalService:
         A 403 is not cached. An unsettled, provisional, or incomplete
         ``result.html`` is not a hit, so the next run fetches it again.
         """
-        client = self.http
-        if client is None:
-            candidate = getattr(self.netkeiba, "http_client", None)
-            if isinstance(candidate, CachingHTTPClient):
-                client = candidate
-        if client is None:
-            return False
-        return client.cached_fetched_at("GET", RESULT_URL, {"race_id": race_id}) is not None
+        return False
 
     def _final_odds(
         self,
         race_id: str,
         settled: SettledRaceResult,
     ) -> tuple[list[OddsQuote] | None, list[NonRunner] | None, str | None, str | None, bool]:
-        pages = self.jra.fetch_odds_pages(race_id, fetched_at=settled.fetched_at)
-        parsed = parse_confirmed_odds(pages.pages, race_id)
-        notes: list[str | None] = [pages.warning, parsed.warning]
-        quotes = list(parsed.quotes) if parsed.confirmed else []
-        source = parsed.source
-        if not _has_win(quotes):
-            post_quotes, post_runners, post_source, post_note = self._post_race_api(race_id)
-            notes.append(post_note)
-            if post_quotes:
-                quotes = _fill_missing(quotes, post_quotes)
-                source = _join_source(source, post_source)
-                if parsed.non_runners:
-                    parsed = FinalOddsParse(
-                        True,
-                        quotes,
-                        _merge_runner_lists(parsed.non_runners, post_runners),
-                        source,
-                        parsed.warning,
-                    )
-                else:
-                    parsed = FinalOddsParse(True, quotes, post_runners, source, parsed.warning)
-        if not _has_win(quotes) and result_is_post_race(settled):
-            quotes = _fill_missing(quotes, quotes_from_settled_win(settled))
-            source = _join_source(source, settled.source)
-        if not quotes:
-            if result_is_post_race(settled):
-                notes.append("final win odds were not on the page")
-            else:
-                notes.append(FINAL_ODDS_NOT_CONFIRMED)
-            return None, parsed.non_runners or None, source, join_warnings(*notes), False
-        notes = [note for note in notes if note != FINAL_ODDS_NOT_CONFIRMED]
-        notes.append(missing_market_warning(quotes))
-        runners = parsed.non_runners
-        return quotes, runners, source, join_warnings(*notes), True
-
-    def _post_race_api(
-        self,
-        race_id: str,
-    ) -> tuple[list[OddsQuote], list[NonRunner], str | None, str | None]:
-        """Netkeiba odds API only when status is result (race_phase post).
-
-        A pre-race payload is discarded. Its numbers are not returned.
-        """
-        win = self._fetch_bet(race_id, "win")
-        if win.race_phase != "post":
-            if win.quotes or win.race_phase == "pre":
-                return [], [], None, FINAL_ODDS_NOT_CONFIRMED
-            return [], [], None, win.reason
-        quotes = list(win.quotes)
-        runners: list[NonRunner] = list(win.non_runners or [])
-        for bet_type in _POST_BET_TYPES:
-            if bet_type == "win":
-                continue
-            snapshot = self._fetch_bet(race_id, bet_type)
-            if snapshot.race_phase != "post":
-                continue
-            quotes.extend(snapshot.quotes)
-            runners.extend(snapshot.non_runners or [])
-        if not quotes:
-            return [], runners, None, win.reason or "final win odds were not on the page"
-        labeled = [label_final_market_quote(quote) for quote in quotes]
-        return labeled, runners, "netkeiba_result", None
-
-    def _fetch_bet(self, race_id: str, bet_type: BetType) -> RaceOdds:
-        fetched_at = tokyo_now()
-        fetch = {
-            "win": self.odds.get_win_odds,
-            "place": self.odds.get_place_odds,
-            "wide": self.odds.get_wide_odds,
-            "umaren": self.odds.get_umaren_odds,
-            "sanrenpuku": self.odds.get_sanrenpuku_odds,
-        }[bet_type]
-        try:
-            return fetch(race_id, fetched_at=fetched_at)
-        except Exception as exc:
-            logger.warning("Final %s odds failed for %s: %s", bet_type, race_id, exc)
-            return RaceOdds(
-                race_id=race_id,
-                bet_types=[bet_type],
-                prefer="live",
-                status="unavailable",
-                reason="fetch failed",
-                encoding=ODDS_ENCODING,
-                race_phase=None,
-                quotes=[],
-                non_runners=None,
-                warning=None,
-                fetched_at=fetched_at,
-            )
+        if settled.result_phase != "confirmed" or not settled.complete:
+            return None, None, None, FINAL_ODDS_NOT_CONFIRMED, False
+        if settled.warning and HISTORY_BEYOND_MENU in settled.warning:
+            return None, None, None, FINAL_ODDS_UNAVAILABLE, False
+        snapshot = self.odds.get_race_odds(
+            race_id,
+            ["win", "place", "wide", "umaren", "sanrenpuku"],
+            fetched_at=settled.fetched_at,
+            final_only=True,
+        )
+        if snapshot.status == "unavailable" or not snapshot.quotes:
+            return None, snapshot.non_runners, None, snapshot.reason or FINAL_ODDS_UNAVAILABLE, False
+        return snapshot.quotes, snapshot.non_runners, "jra_html", snapshot.warning, True
 
     def _cached_stamp(self, race_id: str) -> datetime | None:
         if self.http is None:
@@ -701,7 +604,7 @@ def _transient_failure(exc: BaseException) -> bool:
         return False
     if status in {500, 502, 503, 504}:
         return True
-    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+    if type(exc).__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"}:
         return True
     text = str(exc).lower()
     return "timed out" in text or "timeout" in text or "connection reset" in text
@@ -711,16 +614,16 @@ def _is_result_block(warning: str | None) -> bool:
     """A refused result page stops the range. Odds gaps do not."""
     if not warning:
         return False
-    return RACE_RESULT_FORBIDDEN in warning or RACE_RESULT_LOGIN in warning
+    return "race result returned 403" in warning or "race result requires login" in warning
 
 
 def _stop_line(race_id: str, warning: str | None) -> str:
     if warning and "http_429" in warning:
         reason = "http_429"
-    elif warning and RACE_RESULT_LOGIN in warning:
-        reason = RACE_RESULT_LOGIN
+    elif warning and "race result requires login" in warning:
+        reason = "race result requires login"
     else:
-        reason = RACE_RESULT_FORBIDDEN
+        reason = "race result returned 403"
     return f"stopped at {race_id}: {reason}"
 
 

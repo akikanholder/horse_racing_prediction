@@ -11,7 +11,7 @@ from typing import Any, Literal, TypeVar, cast
 
 from backend.models.course import Course, CourseCondition, WeeklyVenueSchedule
 from backend.models.historical import HistoricalBatch, HistoricalExport
-from backend.models.horse import Horse, HorseBasicInfo
+from backend.models.horse import Horse, HorseBasicInfo, HorsePerformance, Pedigree, PedigreeHorse
 from backend.models.odds import (
     ODDS_ENCODING,
     BetType,
@@ -35,28 +35,19 @@ from backend.models.race import (
 from backend.models.race_trends import RaceTrendReport
 from backend.models.training import TRAINING_FETCH_FAILED, unavailable_training
 from backend.scrapers.day_of_bias import DayOfBiasClient, fetch_failed_publication
+from backend.scrapers.jra_gate import GATE_EXCEPTIONS, gate_reason, raise_if_gate
 from backend.scrapers.jra_headless import close_shared
+from backend.scrapers.jra_odds import ODDS_SKIP_WARNING, JRAOddsScraper
 from backend.scrapers.jra_scraper import JRAScraper
-from backend.scrapers.nar_scraper import NarScraper
-from backend.scrapers.netkeiba_odds_scraper import NetkeibaOddsScraper
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
 from backend.scrapers.race_ids import (
-    UNSUPPORTED_NAR_VENUE,
     jra_only_command_block,
 )
 from backend.scrapers.race_ids import (
     parse_race_id as parse_meeting_race_id,
 )
 from backend.scrapers.runner_status import (
-    JRA_ODDS_FETCH_FAILED,
-    POST_POSITIONS_MISSING,
-    RACE_CARD_NOT_FOUND,
-    SCRATCH_STATUS_MISSING,
-    ScratchPage,
-    apply_scratch_page,
     join_warnings,
     merge_non_runners,
-    post_position_warning,
 )
 from backend.scrapers.training_scraper import TrainingScraper
 from backend.services.final_odds_service import FinalOddsService
@@ -64,6 +55,11 @@ from backend.services.historical_service import HistoricalService
 from backend.services.race_trend_service import RaceTrendService
 
 logger = logging.getLogger(__name__)
+
+HORSE_PAGE_UNSUPPORTED = "horse page is not supported until the JRA horse page is added"
+RUNS_BEYOND_CARD = "runs 5-20 are not on the JRA race card until the horse page is added"
+CARD_UNAVAILABLE = "card_unavailable"
+NAR_UNSUPPORTED = "unsupported: NAR is not available; netkeiba is training-only"
 
 _ModelT = TypeVar("_ModelT")
 
@@ -75,15 +71,14 @@ class RaceService:
         """Initialize race service.
 
         ``fetch_mode`` is ``html`` (the HTTP path), ``headless``, or ``auto``.
-        It applies to JRA official pages. netkeiba near-runs stay on HTTP.
+        It applies to JRA official pages.
         """
         if fetch_mode not in {"html", "headless", "auto"}:
             fetch_mode = "html"
         self.fetch_mode = fetch_mode
         self._jra_scraper: JRAScraper | None = None
-        self._netkeiba_scraper: NetkeibaScraper | None = None
-        self._nar_scraper: NarScraper | None = None
-        self._odds_scraper: NetkeibaOddsScraper | None = None
+        self._results: object | None = None
+        self._odds_scraper: JRAOddsScraper | None = None
         self._training_scraper: TrainingScraper | None = None
         self._day_of_bias: DayOfBiasClient | None = None
 
@@ -95,26 +90,19 @@ class RaceService:
         return self._jra_scraper
 
     @property
-    def netkeiba_scraper(self) -> NetkeibaScraper:
-        """Get or create Netkeiba scraper."""
-        if self._netkeiba_scraper is None:
-            self._netkeiba_scraper = NetkeibaScraper()
-            self._netkeiba_scraper.fetch_mode = self.fetch_mode
-        return self._netkeiba_scraper
+    def result_scraper(self):
+        """JRA accessS client. Created on first use and shares no netkeiba session."""
+        if self._results is None:
+            from backend.scrapers.jra_results import JRAResultScraper
+
+            self._results = JRAResultScraper()
+        return self._results
 
     @property
-    def nar_scraper(self) -> NarScraper:
-        """南関 cards and results. Created only when a NAR id is requested."""
-        if self._nar_scraper is None:
-            mode = self.fetch_mode if self.fetch_mode in {"html", "headless", "auto"} else "html"
-            self._nar_scraper = NarScraper(fetch_mode=mode)  # type: ignore[arg-type]
-        return self._nar_scraper
-
-    @property
-    def odds_scraper(self) -> NetkeibaOddsScraper:
-        """Get or create the netkeiba odds client."""
+    def odds_scraper(self) -> JRAOddsScraper:
+        """JRA accessO client."""
         if self._odds_scraper is None:
-            self._odds_scraper = NetkeibaOddsScraper()
+            self._odds_scraper = JRAOddsScraper()
         return self._odds_scraper
 
     def get_weekly_races(self, *, fetch_mode: str | None = None) -> RaceSchedule:
@@ -125,7 +113,7 @@ class RaceService:
     def _weekly_races(self) -> RaceSchedule:
         """Get this week's race schedule from all sources.
 
-        Combines data from JRA and netkeiba for comprehensive coverage.
+        The list is the JRA shutuba menu. Gate failures propagate.
 
         Returns:
             RaceSchedule with all available races
@@ -138,19 +126,8 @@ class RaceService:
                 all_races[race.race_id] = race
             logger.info(f"Fetched {len(jra_schedule.races)} races from JRA")
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to fetch from JRA: {e}")
-
-        try:
-            netkeiba_schedule = self.netkeiba_scraper.get_weekly_races()
-            for race in netkeiba_schedule.races:
-                if race.race_id in all_races:
-                    existing = all_races[race.race_id]
-                    all_races[race.race_id] = self._merge_race_info(existing, race)
-                else:
-                    all_races[race.race_id] = race
-            logger.info(f"Fetched {len(netkeiba_schedule.races)} races from netkeiba")
-        except Exception as e:
-            logger.error(f"Failed to fetch from netkeiba: {e}")
 
         from backend.utils.date_utils import get_current_week_dates
 
@@ -166,8 +143,7 @@ class RaceService:
     def get_races_for_date(self, target_date: date) -> list[Race]:
         """Get every race held on the given date.
 
-        Combines the weekly schedule (filtered to the date) with the
-        netkeiba race list for that date.
+        Uses the weekly shutuba list, then the accessS menu when that day is not on it.
 
         Args:
             target_date: Date to collect races for
@@ -188,18 +164,16 @@ class RaceService:
                 target_date,
             )
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to filter weekly races for {target_date}: {e}")
 
-        try:
-            dated_races = self.netkeiba_scraper.get_races_by_date(target_date)
-            for race in dated_races:
-                if race.race_id in all_races:
-                    all_races[race.race_id] = self._merge_race_info(all_races[race.race_id], race)
-                else:
+        if not all_races:
+            try:
+                for race in self.result_scraper.list_races(target_date):
                     all_races[race.race_id] = race
-            logger.info(f"Fetched {len(dated_races)} races for {target_date} from netkeiba")
-        except Exception as e:
-            logger.error(f"Failed to fetch races for {target_date}: {e}")
+            except Exception as e:
+                raise_if_gate(e)
+                logger.error(f"Failed to fetch races for {target_date}: {e}")
 
         return sorted(all_races.values(), key=lambda race: (race.venue, race.race_number))
 
@@ -214,11 +188,8 @@ class RaceService:
     ) -> RaceCard | None:
         """Get race card with all entries."""
         with self._using(fetch_mode):
-            if parse_meeting_race_id(race_id).kind == "nar_unsupported":
+            if _nar_request(race_id, circuit):
                 return _unsupported_nar_card(race_id)
-            if _uses_nar(race_id, circuit):
-                card = self.nar_scraper.get_race_card(race_id)
-                return _stamp_nar_expectation(card, expect_date, expect_venue)
             card = self._race_card(race_id)
         if card is None:
             return None
@@ -229,10 +200,7 @@ class RaceService:
     def _race_card(self, race_id: str) -> RaceCard | None:
         """Get race card with all entries.
 
-        Combines the netkeiba shutuba page with the JRA accessD card.
-        A source that fails is ignored when the other source returns a card.
-        accessD HTTP 403 from datacenter egress is that kind of failure: the
-        netkeiba card is kept. jradb may need a residential browser later.
+        The card is accessD only. A miss is ``card_unavailable``. Gate failures propagate.
 
         Args:
             race_id: Race ID
@@ -240,24 +208,15 @@ class RaceService:
         Returns:
             RaceCard with entries or None
         """
-        netkeiba_card: RaceCard | None = None
-        jra_card: RaceCard | None = None
-
-        try:
-            netkeiba_card = self.netkeiba_scraper.get_race_card(race_id)
-        except Exception as e:
-            logger.error(f"Failed to get netkeiba race card for {race_id}: {e}")
-
         try:
             jra_card = self.jra_scraper.get_race_card(race_id)
         except Exception as e:
-            logger.warning(
-                "JRA accessD card unavailable for %s (%s); keeping the netkeiba card",
-                race_id,
-                e,
-            )
-
-        return self._attach_day_of_bias(self._merge_race_cards(netkeiba_card, jra_card))
+            raise_if_gate(e)
+            logger.warning("JRA accessD card unavailable for %s (%s)", race_id, e)
+            jra_card = None
+        if jra_card is None:
+            return _unavailable_card(race_id, CARD_UNAVAILABLE)
+        return self._attach_day_of_bias(jra_card)
 
     def get_race_export_bundle(self, race_id: str) -> tuple[RaceCard | None, list[RaceResult]]:
         """Load a race card and its results without fetching the card twice.
@@ -271,10 +230,10 @@ class RaceService:
         race_card = self.get_race_card(race_id)
         results: list[RaceResult] = []
         try:
-            fetched = self.netkeiba_scraper.get_race_result(race_id)
-            if fetched:
-                results = fetched
+            settled = self.result_scraper.get_settled_race_result(race_id)
+            results = _results_from_settled(settled)
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get race result for {race_id}: {e}")
         return race_card, results
 
@@ -292,12 +251,13 @@ class RaceService:
             if not race_card:
                 return None
 
-            results = self.netkeiba_scraper.get_race_result(race_id)
+            settled = self.result_scraper.get_settled_race_result(race_id)
+            results = _results_from_settled(settled)
             if not results:
                 return None
-
             return RaceWithResults(race=race_card.race, results=results)
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get race result for {race_id}: {e}")
             return None
 
@@ -318,19 +278,8 @@ class RaceService:
     ) -> SettledRaceResult:
         """Settled finish order and payouts for one race."""
         with self._using(fetch_mode):
-            if parse_meeting_race_id(race_id).kind == "nar_unsupported":
+            if _nar_request(race_id, circuit):
                 return _unsupported_nar_result(race_id)
-            if _uses_nar(race_id, circuit):
-                settled = self.nar_scraper.get_settled_race_result(
-                    race_id,
-                    wait_complete=wait_complete,
-                    retry_interval=retry_interval,
-                    max_wait=max_wait,
-                    sleeper=sleeper,
-                    clock=clock,
-                    now=now,
-                )
-                return _stamp_nar_expectation(settled, expect_date, expect_venue)
             settled = self._settled_race_result(
                 race_id,
                 wait_complete=wait_complete,
@@ -353,7 +302,7 @@ class RaceService:
         expect_venue: str | None,
     ) -> _ModelT:
         """Attach a list or shape mismatch. A blocked list is not retried."""
-        note = _race_id_note(self.netkeiba_scraper, race_id, expect_date, expect_venue)
+        note = _race_id_note(self.result_scraper, race_id, expect_date, expect_venue)
         if not note or not hasattr(model, "model_copy"):
             return model
         current = getattr(model, "warning", None)
@@ -380,12 +329,10 @@ class RaceService:
             race_id: Race ID
 
         Returns:
-            Settled race result from the netkeiba result page
+            Settled race result from the JRA accessS page
         """
-        if not wait_complete:
-            return self.netkeiba_scraper.get_settled_race_result(race_id)
         kwargs: dict[str, object] = {
-            "wait_complete": True,
+            "wait_complete": wait_complete,
             "retry_interval": retry_interval,
             "max_wait": max_wait,
         }
@@ -395,7 +342,7 @@ class RaceService:
             kwargs["clock"] = clock
         if now is not None:
             kwargs["now"] = now
-        return self.netkeiba_scraper.get_settled_race_result(race_id, **kwargs)  # type: ignore[arg-type]
+        return self.result_scraper.get_settled_race_result(race_id, **kwargs)
 
     def get_historical_races(
         self,
@@ -480,14 +427,14 @@ class RaceService:
                 on_date=on_date,
                 date_from=date_from,
                 date_to=date_to,
-            recent_meeting=recent_meeting,
-            as_of=as_of,
-            today=today,
-            request_timeout=request_timeout,
-            retries=retries,
-            concurrency=concurrency,
-            time_budget=time_budget,
-        )
+                recent_meeting=recent_meeting,
+                as_of=as_of,
+                today=today,
+                request_timeout=request_timeout,
+                retries=retries,
+                concurrency=concurrency,
+                time_budget=time_budget,
+            )
 
     def get_final_combination_odds(
         self,
@@ -576,62 +523,15 @@ class RaceService:
                 fetched_at=fetched_at,
             )
 
-        snapshots = [
-            self._fetch_bet_odds(race_id, bet_type, fetched_at, preference) for bet_type in selected
-        ]
-        if len(snapshots) == 1:
-            snapshot = snapshots[0].model_copy(update={"prefer": preference, "bet_types": selected})
-        else:
-            snapshot = _merge_odds_snapshots(race_id, selected, preference, fetched_at, snapshots)
-        if isinstance(self._odds_scraper, NetkeibaOddsScraper):
-            snapshot = self._prefer_jra_scratches(snapshot, race_id)
-        return snapshot
-
-    def _fetch_bet_odds(
-        self,
-        race_id: str,
-        bet_type: BetType,
-        fetched_at: datetime,
-        preference: OddsPrefer,
-    ) -> RaceOdds:
-        """Fetch one bet type. Does not retry with the other kind."""
-        if bet_type == "win":
-            fetch = self.odds_scraper.get_win_odds
-        elif bet_type == "wide":
-            fetch = self.odds_scraper.get_wide_odds
-        elif bet_type == "umaren":
-            fetch = self.odds_scraper.get_umaren_odds
-        else:
-            fetch = self.odds_scraper.get_sanrenpuku_odds
         try:
-            snapshot = fetch(race_id, fetched_at=fetched_at)
-        except Exception as e:
-            logger.error("Failed to get %s odds for %s: %s", bet_type, race_id, e)
-            return RaceOdds(
-                race_id=race_id,
-                bet_types=[bet_type],
-                prefer=preference,
-                status="unavailable",
-                reason="fetch failed",
-                encoding=ODDS_ENCODING,
-                race_phase=None,
-                quotes=[],
-                fetched_at=fetched_at,
-            )
-        return snapshot.model_copy(update={"prefer": preference, "bet_types": [bet_type]})
-
-    def _prefer_jra_scratches(self, snapshot: RaceOdds, race_id: str) -> RaceOdds:
-        """JRA scratch marks win. A 403 keeps the netkeiba list and warns.
-
-        Odds numbers already on the snapshot are not replaced with a JRA price.
-        A JRA ``----`` or ``取消`` nulls that quote.
-        """
-        try:
-            page = self.jra_scraper.odds_scratches(race_id, fetched_at=snapshot.fetched_at)
-        except Exception as e:
-            logger.warning("JRA odds scratch lookup failed for %s: %s", race_id, e)
-            page = ScratchPage(None, set(), JRA_ODDS_FETCH_FAILED, False)
-        return apply_scratch_page(snapshot, page)
+            snapshot = self.odds_scraper.get_race_odds(race_id, selected, fetched_at=fetched_at)
+        except GATE_EXCEPTIONS as exc:
+            reason = gate_reason(exc)
+            logger.warning("%s", reason)
+            raise
+        if snapshot.status == "unavailable" and snapshot.warning is None:
+            snapshot = snapshot.model_copy(update={"warning": ODDS_SKIP_WARNING})
+        return snapshot.model_copy(update={"prefer": preference, "bet_types": selected})
 
     @property
     def training_scraper(self) -> TrainingScraper:
@@ -641,52 +541,22 @@ class RaceService:
         return self._training_scraper
 
     def get_horse_info(self, horse_id: str) -> Horse | None:
-        """Get horse identity and near-run history.
+        """Horse pages are not fetched until the JRA horse page is added.
 
-        ``performances`` are past runs from the horse result page. They are not
-        the result of a race being predicted. ``training`` is not fetched:
-        競馬ブック and speedkeiba are disabled, so the warning is
-        ``training not fetched``.
-        A NAR race id is not a horse id and is not fetched.
-
-        Args:
-            horse_id: Horse ID
-
-        Returns:
-            Horse information or None
+        Returns None. The warning is ``horse page is not supported until the
+        JRA horse page is added``. This does not open a socket.
         """
-        if jra_only_command_block(horse_id):
-            return None
-        try:
-            horse = self.netkeiba_scraper.get_horse_info(horse_id)
-        except Exception as e:
-            logger.error(f"Failed to get horse info for {horse_id}: {e}")
-            return None
-        if horse is None:
-            return None
-        try:
-            training = self.training_scraper.training_for_horse(
-                horse.horse_name,
-                birth_date=horse.birth_date,
-                sex=horse.sex,
-            )
-        except Exception as e:
-            logger.error("Failed to get training for %s: %s", horse_id, e)
-            training = unavailable_training(TRAINING_FETCH_FAILED)
-        return horse.model_copy(update={"training": training})
+        del horse_id
+        logger.warning(HORSE_PAGE_UNSUPPORTED)
+        return None
 
     def get_horses_for_race(self, race_id: str) -> list[HorseBasicInfo]:
         """Get entrants with near-run history, pedigree, and running style.
 
-        ``recent_performances`` is that horse's public past runs, at most five,
-        not this race's result. Fewer than five public runs set ``warning``.
-        ``login_required_for_more`` is taken from the result page. No netkeiba
-        login is attempted.
-        Pedigree comes from ``/horse/ped/{horse_id}/``. Running style is derived
-        only from those near runs (at most five).         ``track_bias`` copies the
-        card's venue, surface, distance, and going. Inside/outside and pace
-        bias are copied only when accessD or JRA baba prints those labels.
-        ``training`` is not fetched from 競馬ブック or speedkeiba.
+        Built from the JRA shutuba only: frame, number, name, sex, age, weight,
+        jockey, trainer, owner, body weight, sire, dam, damsire, and the four
+        past starts already on the card. Runs 5-20 stay null with a warning.
+        ``horse_id`` is the 10-digit registration number on the name link.
 
         Args:
             race_id: Race ID
@@ -694,71 +564,61 @@ class RaceService:
         Returns:
             List of horses with basic info
         """
-        if jra_only_command_block(race_id):
+        if _nar_request(race_id, None):
             return []
-        horses = []
-
+        horses: list[HorseBasicInfo] = []
         try:
-            race_card = self.netkeiba_scraper.get_race_card(race_id)
-            if not race_card:
-                return horses
-
-            race_card = self._attach_day_of_bias(race_card)
-            if race_card is None:
-                return horses
-            bias = race_card.race.track_bias or horse_track_bias()
-            names = [
-                entry.horse_name
-                for entry in race_card.entries
-                if entry.horse_id and entry.horse_name
-            ]
-            try:
-                training_by_name = self.training_scraper.training_for_race(
-                    race_id, race_card.race.race_name, names
-                )
-            except Exception as e:
-                logger.error("Failed to get training for race %s: %s", race_id, e)
-                training_by_name = {
-                    name: unavailable_training(TRAINING_FETCH_FAILED) for name in names
-                }
-            for entry in race_card.entries:
-                if entry.horse_id:
-                    fetched = self.netkeiba_scraper.get_horse_performances(entry.horse_id, limit=5)
-                    (
-                        performances,
-                        runs_fetched,
-                        login_required_for_more,
-                        run_source,
-                        run_fetched_at,
-                        run_warning,
-                    ) = _recent_runs_from_fetch(fetched)
-                    pedigree = self.netkeiba_scraper.get_pedigree(entry.horse_id)
-                    training = training_by_name.get(entry.horse_name) or unavailable_training(
-                        TRAINING_FETCH_FAILED
-                    )
-                    horse_info = HorseBasicInfo(
-                        horse_id=entry.horse_id,
-                        horse_name=entry.horse_name,
-                        sex=entry.sex or "不明",
-                        age=entry.age or 0,
-                        sire_name=pedigree.sire.name if pedigree.sire else None,
-                        dam_name=pedigree.dam.name if pedigree.dam else None,
-                        trainer_name=entry.trainer_name,
-                        recent_performances=performances,
-                        runs_fetched=runs_fetched,
-                        login_required_for_more=login_required_for_more,
-                        source=run_source,
-                        fetched_at=run_fetched_at,
-                        warning=run_warning,
-                        pedigree=pedigree,
-                        track_bias=bias,
-                        training=training,
-                    )
-                    horses.append(horse_info)
-
+            race_card = self._race_card(race_id)
+        except GATE_EXCEPTIONS:
+            raise
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get horses for race {race_id}: {e}")
-
+            return horses
+        if race_card is None or not race_card.entries:
+            return horses
+        bias = race_card.race.track_bias or horse_track_bias()
+        names = [entry.horse_name for entry in race_card.entries if entry.horse_name]
+        training_by_name = {name: unavailable_training(TRAINING_FETCH_FAILED) for name in names}
+        try:
+            training_by_name = self.training_scraper.training_for_race(
+                race_id, race_card.race.race_name, names
+            )
+        except Exception as e:
+            raise_if_gate(e)
+            logger.error("Failed to get training for race %s: %s", race_id, e)
+        for entry in race_card.entries:
+            if not entry.horse_id:
+                continue
+            performances = [_performance_from_card(start) for start in entry.past_starts]
+            performances = [item for item in performances if item is not None]
+            pedigree = Pedigree(
+                sire=PedigreeHorse(name=entry.sire_name) if entry.sire_name else None,
+                dam=PedigreeHorse(name=entry.dam_name) if entry.dam_name else None,
+                damsire=PedigreeHorse(name=entry.damsire_name) if entry.damsire_name else None,
+                source="jra_html" if entry.sire_name or entry.dam_name else None,
+                warning=None
+                if entry.sire_name and entry.dam_name
+                else "pedigree not on the race card",
+            )
+            horses.append(
+                HorseBasicInfo(
+                    horse_id=entry.horse_id,
+                    horse_name=entry.horse_name,
+                    sex=entry.sex or "不明",
+                    age=entry.age or 0,
+                    sire_name=entry.sire_name,
+                    dam_name=entry.dam_name,
+                    trainer_name=entry.trainer_name,
+                    recent_performances=performances,
+                    source="jra_html" if performances else None,
+                    fetched_at=entry.fetched_at,
+                    warning=RUNS_BEYOND_CARD,
+                    pedigree=pedigree,
+                    track_bias=bias,
+                    training=training_by_name.get(entry.horse_name),
+                )
+            )
         return horses
 
     def get_venue_schedules(self) -> list[WeeklyVenueSchedule]:
@@ -770,6 +630,7 @@ class RaceService:
         try:
             return self.jra_scraper.get_venue_schedules()
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get venue schedules: {e}")
             return []
 
@@ -785,6 +646,7 @@ class RaceService:
         try:
             return self.jra_scraper.get_course_info(venue)
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get course info for {venue}: {e}")
             return None
 
@@ -800,6 +662,7 @@ class RaceService:
         try:
             return self.jra_scraper.get_course_conditions(venue)
         except Exception as e:
+            raise_if_gate(e)
             logger.error(f"Failed to get course conditions for {venue}: {e}")
             return None
 
@@ -816,42 +679,6 @@ class RaceService:
                 courses.append(course)
         return courses
 
-    def _merge_race_cards(
-        self, netkeiba_card: RaceCard | None, jra_card: RaceCard | None
-    ) -> RaceCard | None:
-        """Merge shutuba cards, keeping netkeiba ids when both sources have them.
-
-        Args:
-            netkeiba_card: Card from netkeiba
-            jra_card: Card from JRA accessD
-
-        Returns:
-            Merged card, the only available card, or None
-        """
-        if netkeiba_card is None and jra_card is None:
-            return None
-        if netkeiba_card is None:
-            return jra_card
-        if jra_card is None:
-            return netkeiba_card
-
-        race = self._merge_race_info(jra_card.race, netkeiba_card.race)
-        entries = self._merge_entries(netkeiba_card.entries, jra_card.entries)
-        if race.entry_count is None and entries:
-            race = race.model_copy(update={"entry_count": len(entries)})
-        warning = join_warnings(jra_card.warning, netkeiba_card.warning)
-        if not entries:
-            warning = join_warnings(warning, RACE_CARD_NOT_FOUND)
-        if entries and all(
-            entry.bracket_number is not None and entry.horse_number is not None
-            for entry in entries
-        ):
-            warning = _drop_warning(warning, POST_POSITIONS_MISSING)
-        if entries and any(entry.status is None for entry in entries):
-            warning = join_warnings(warning, SCRATCH_STATUS_MISSING)
-        warning = join_warnings(warning, post_position_warning(entries))
-        return RaceCard(race=race, entries=entries, warning=warning)
-
     @property
     def day_of_bias(self) -> DayOfBiasClient:
         """Official pre-race bias client. Shares the accessD cache with JRA."""
@@ -866,6 +693,7 @@ class RaceService:
         try:
             publication = self.day_of_bias.publication_for(card.race)
         except Exception as e:
+            raise_if_gate(e)
             logger.warning("Day-of track bias lookup failed for %s: %s", card.race.race_id, e)
             publication = fetch_failed_publication()
         current = card.race.track_bias or track_bias_from_race(card.race)
@@ -986,12 +814,9 @@ class RaceService:
         if self._jra_scraper:
             self._jra_scraper.close()
             self._jra_scraper = None
-        if self._netkeiba_scraper:
-            self._netkeiba_scraper.close()
-            self._netkeiba_scraper = None
-        if self._nar_scraper:
-            self._nar_scraper.close()
-            self._nar_scraper = None
+        if self._results is not None and hasattr(self._results, "close"):
+            self._results.close()
+            self._results = None
         if self._odds_scraper:
             self._odds_scraper.close()
             self._odds_scraper = None
@@ -1006,25 +831,15 @@ class RaceService:
         chosen = fetch_mode if fetch_mode in {"html", "headless", "auto"} else self.fetch_mode
         previous = self.fetch_mode
         previous_jra = getattr(self._jra_scraper, "fetch_mode", None)
-        previous_nk = getattr(self._netkeiba_scraper, "fetch_mode", None)
-        previous_nar = getattr(self._nar_scraper, "fetch_mode", None)
         self.fetch_mode = chosen
         if self._jra_scraper is not None and hasattr(self._jra_scraper, "fetch_mode"):
             self._jra_scraper.fetch_mode = chosen  # type: ignore[assignment]
-        if self._netkeiba_scraper is not None and hasattr(self._netkeiba_scraper, "fetch_mode"):
-            self._netkeiba_scraper.fetch_mode = chosen
-        if self._nar_scraper is not None and hasattr(self._nar_scraper, "fetch_mode"):
-            self._nar_scraper.fetch_mode = chosen  # type: ignore[assignment]
         try:
             yield
         finally:
             self.fetch_mode = previous
             if previous_jra is not None and hasattr(self._jra_scraper, "fetch_mode"):
                 self._jra_scraper.fetch_mode = previous_jra  # type: ignore[assignment]
-            if previous_nk is not None and hasattr(self._netkeiba_scraper, "fetch_mode"):
-                self._netkeiba_scraper.fetch_mode = previous_nk
-            if previous_nar is not None and hasattr(self._nar_scraper, "fetch_mode"):
-                self._nar_scraper.fetch_mode = previous_nar  # type: ignore[assignment]
 
     def __enter__(self):
         """Context manager entry."""
@@ -1192,7 +1007,9 @@ def _take_entry(unused: list[RaceEntry], entry: RaceEntry) -> RaceEntry | None:
     key = _entry_name_key(entry.horse_name)
     if not key:
         return None
-    matches = [index for index, other in enumerate(unused) if _entry_name_key(other.horse_name) == key]
+    matches = [
+        index for index, other in enumerate(unused) if _entry_name_key(other.horse_name) == key
+    ]
     if len(matches) != 1:
         return None
     return unused.pop(matches[0])
@@ -1205,8 +1022,7 @@ def _drop_warning(warning: str | None, text: str) -> str | None:
     return "; ".join(parts) or None
 
 
-def _unsupported_nar_card(race_id: str) -> RaceCard:
-    """A 南関-shaped id for a track this phase does not fetch. No network."""
+def _unavailable_card(race_id: str, warning: str) -> RaceCard:
     parsed = parse_meeting_race_id(race_id)
     return RaceCard(
         race=Race(
@@ -1220,8 +1036,13 @@ def _unsupported_nar_card(race_id: str) -> RaceCard:
             track_type="不明",
         ),
         entries=[],
-        warning=UNSUPPORTED_NAR_VENUE,
+        warning=warning,
     )
+
+
+def _unsupported_nar_card(race_id: str) -> RaceCard:
+    """南関 is not fetched. No network."""
+    return _unavailable_card(race_id, NAR_UNSUPPORTED)
 
 
 def _unsupported_nar_result(race_id: str) -> SettledRaceResult:
@@ -1236,7 +1057,7 @@ def _unsupported_nar_result(race_id: str) -> SettledRaceResult:
         complete=False,
         results=[],
         payouts=[],
-        warning=UNSUPPORTED_NAR_VENUE,
+        warning=NAR_UNSUPPORTED,
     )
 
 
@@ -1281,13 +1102,13 @@ def _nar_history_block(note: str) -> HistoricalBatch:
     return HistoricalBatch(fetched_at=tokyo_now(), warning=note)
 
 
-def _uses_nar(race_id: str, circuit: str | None) -> bool:
-    """True when this request should stay on nar.netkeiba.com and skip JRA."""
-    if circuit == "jra":
-        return False
+def _nar_request(race_id: str, circuit: str | None) -> bool:
+    """南関 ids and an explicit nar circuit are unsupported. Nothing is fetched."""
     if circuit == "nar":
         return True
-    return parse_meeting_race_id(race_id).kind == "nar"
+    if circuit == "jra":
+        return False
+    return parse_meeting_race_id(race_id).kind in {"nar", "nar_unsupported"}
 
 
 def _stamp_nar_expectation(model: Any, expect_date: date | None, expect_venue: str | None) -> Any:
@@ -1315,21 +1136,72 @@ def _stamp_nar_expectation(model: Any, expect_date: date | None, expect_venue: s
 
 
 def _race_id_note(
-    netkeiba: object,
+    results: object,
     race_id: str,
     meeting: date | None,
     venue: str | None,
 ) -> str | None:
-    """Warn when the id is not on that day's list. No date means a shape check only."""
-    from backend.scrapers.netkeiba_scraper import NetkeibaScraper
+    """Warn when the id is not on that day's JRA list. No date means a shape check only."""
     from backend.scrapers.race_ids import parse_race_id
     from backend.services.race_id_service import RaceIdService
 
     if meeting is None and not venue:
         if parse_race_id(race_id).kind is None:
-            return "race id was not a netkeiba, NAR, or JRA id"
+            return "race id was not a JRA id"
         return None
-    if not isinstance(netkeiba, NetkeibaScraper):
-        return None
-    service = RaceIdService(netkeiba)
+    service = RaceIdService(results)  # type: ignore[arg-type]
     return service.mismatch(race_id, meeting, venue)
+
+
+def _results_from_settled(settled: SettledRaceResult) -> list[RaceResult]:
+    rows: list[RaceResult] = []
+    for finisher in settled.results:
+        if (
+            finisher.horse_number is None
+            or finisher.bracket_number is None
+            or not finisher.horse_name
+        ):
+            continue
+        rows.append(
+            RaceResult(
+                rank=finisher.rank,
+                bracket_number=finisher.bracket_number,
+                horse_number=finisher.horse_number,
+                horse_name=finisher.horse_name,
+                horse_id=finisher.horse_id,
+                finish_time=finisher.finish_time,
+                margin=finisher.margin,
+                passing_order=finisher.passing_order,
+                last_3f=finisher.last_3f,
+                jockey_name=finisher.jockey_name,
+                odds=finisher.odds,
+                popularity=finisher.popularity,
+            )
+        )
+    return rows
+
+
+def _performance_from_card(start: object) -> HorsePerformance | None:
+    from backend.models.race import CardPastStart
+
+    if not isinstance(start, CardPastStart) or start.race_date is None or not start.venue:
+        return None
+    return HorsePerformance(
+        race_date=start.race_date,
+        race_name=start.race_name or "",
+        venue=start.venue,
+        distance=start.distance,
+        track_type=start.track_type,
+        track_condition=start.track_condition,
+        entry_count=start.entry_count,
+        horse_number=start.horse_number,
+        rank=start.rank,
+        popularity=start.popularity,
+        jockey_name=start.jockey_name,
+        weight=start.weight,
+        horse_weight=start.horse_weight,
+        finish_time=start.finish_time,
+        margin=start.margin,
+        passing_order=start.passing_order,
+        last_3f=start.last_3f,
+    )

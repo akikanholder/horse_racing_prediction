@@ -7,9 +7,9 @@ from contextlib import contextmanager
 from datetime import date, datetime
 
 from backend.models.track import CourseInfo, TrackInfo, empty_track_info
+from backend.scrapers.jra_gate import raise_if_gate
 from backend.scrapers.jra_headless import close_shared
 from backend.scrapers.jra_track_scraper import JRATrackScraper
-from backend.scrapers.netkeiba_track_scraper import NetkeibaTrackScraper
 from backend.scrapers.track_freshness import (
     apply_measurement_freshness,
     needs_fresh_wait,
@@ -26,9 +26,7 @@ logger = logging.getLogger(__name__)
 class TrackInfoService:
     """Service for fetching and aggregating track information from multiple sources.
 
-    This service provides a unified interface for accessing track condition data
-    from both JRA and Netkeiba. It can merge data from multiple sources to provide
-    more complete information.
+        Track condition comes from the JRA baba pages only.
     """
 
     RACECOURSE_CODE_MAPPING = {
@@ -47,23 +45,19 @@ class TrackInfoService:
     def __init__(
         self,
         jra_scraper: JRATrackScraper | None = None,
-        netkeiba_scraper: NetkeibaTrackScraper | None = None,
         fetch_mode: str = "html",
     ):
         """Initialize the service with scrapers.
 
         Args:
             jra_scraper: JRA scraper instance (created if not provided)
-            netkeiba_scraper: Netkeiba scraper instance (created if not provided)
             fetch_mode: ``html``, ``headless``, or ``auto`` for the JRA baba pages
         """
         if fetch_mode not in {"html", "headless", "auto"}:
             fetch_mode = "html"
         self.fetch_mode = fetch_mode
         self._jra_scraper = jra_scraper
-        self._netkeiba_scraper = netkeiba_scraper
         self._owns_jra_scraper = jra_scraper is None
-        self._owns_netkeiba_scraper = netkeiba_scraper is None
 
     @property
     def jra_scraper(self) -> JRATrackScraper:
@@ -71,13 +65,6 @@ class TrackInfoService:
         if self._jra_scraper is None:
             self._jra_scraper = JRATrackScraper(fetch_mode=self.fetch_mode)  # type: ignore[arg-type]
         return self._jra_scraper
-
-    @property
-    def netkeiba_scraper(self) -> NetkeibaTrackScraper:
-        """Get Netkeiba scraper, creating if necessary."""
-        if self._netkeiba_scraper is None:
-            self._netkeiba_scraper = NetkeibaTrackScraper()
-        return self._netkeiba_scraper
 
     def get_track_info_from_jra(
         self,
@@ -99,34 +86,6 @@ class TrackInfoService:
         jra_code = self._get_jra_code(racecourse)
         return self.jra_scraper.scrape(
             jra_code,
-            race_date=race_date,
-            today=today,
-            race_date_warning=race_date_warning,
-        )
-
-    def get_track_info_from_netkeiba(
-        self,
-        racecourse: str | None = None,
-        date: str | None = None,
-        *,
-        race_date: date | None = None,
-        today: date | None = None,
-        race_date_warning: str | None = None,
-    ) -> TrackInfo:
-        """Get track information from Netkeiba.
-
-        Args:
-            racecourse: Racecourse name in Japanese (e.g., '中山') or
-                       Netkeiba ID (e.g., '06')
-            date: Date in YYYYMMDD format
-
-        Returns:
-            TrackInfo from Netkeiba
-        """
-        netkeiba_id = self._get_netkeiba_id(racecourse)
-        return self.netkeiba_scraper.scrape(
-            netkeiba_id,
-            date,
             race_date=race_date,
             today=today,
             race_date_warning=race_date_warning,
@@ -243,6 +202,7 @@ class TrackInfoService:
             try:
                 results["jra"] = self.get_track_info_from_jra(racecourse, **fresh)
             except Exception as e:
+                raise_if_gate(e)
                 logger.warning(f"Failed to get JRA track info: {e}")
                 errors["jra"] = str(e)
                 results["jra"] = apply_measurement_freshness(
@@ -252,36 +212,7 @@ class TrackInfoService:
                     race_date_warning=race_warning,
                 )
 
-        # JRA 403, a foreign tab, or a page with no cushion number falls back to
-        # netkeiba's public track page for the same venue and date. The JRA
-        # payload stays the failure. Values copied from netkeiba name that source.
-        if "netkeiba" in sources or _jra_needs_netkeiba(results.get("jra")):
-            try:
-                results["netkeiba"] = self.get_track_info_from_netkeiba(racecourse, date, **fresh)
-            except Exception as e:
-                logger.warning(f"Failed to get Netkeiba track info: {e}")
-                errors["netkeiba"] = str(e)
-                results["netkeiba"] = apply_measurement_freshness(
-                    empty_track_info("Netkeiba", "netkeiba track fetch failed"),
-                    race_date=race_day,
-                    today=today,
-                    race_date_warning=race_warning,
-                )
-
-        jra_info = results.get("jra")
-        netkeiba_info = results.get("netkeiba")
-        if (
-            merge
-            and jra_info is not None
-            and netkeiba_info is not None
-            and (jra_info.racecourse or netkeiba_info.racecourse)
-        ):
-            results["merged"] = apply_measurement_freshness(
-                self._merge_track_info(jra_info, netkeiba_info),
-                race_date=race_day,
-                today=today,
-                race_date_warning=race_warning,
-            )
+        del date, sources, merge
 
         if errors:
             logger.info(f"Errors during scraping: {errors}")
@@ -438,8 +369,6 @@ class TrackInfoService:
         """Close scraper sessions."""
         if self._owns_jra_scraper and self._jra_scraper:
             self._jra_scraper.close()
-        if self._owns_netkeiba_scraper and self._netkeiba_scraper:
-            self._netkeiba_scraper.close()
         if self._owns_jra_scraper:
             close_shared()
 
@@ -469,14 +398,6 @@ class TrackInfoService:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
         return False
-
-
-def _jra_needs_netkeiba(info: TrackInfo | None) -> bool:
-    """True when JRA did not publish a cushion number for the requested meeting."""
-    if info is None or info.racecourse is None:
-        return True
-    cushion = info.turf.cushion if info.turf is not None else None
-    return cushion is None or cushion.value is None
 
 
 def join_track_warnings(*parts: str | None) -> str | None:

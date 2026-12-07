@@ -278,7 +278,7 @@ def test_service_keeps_race_conditions_when_bias_labels_are_published():
         {BABA_TOKYO: _kyoto_page(), BABA_KYOTO: _kyoto_page()},
     )
 
-    class Netkeiba:
+    class Jra:
         def get_race_card(self, race_id: str) -> RaceCard:
             return RaceCard(
                 race=_race(race_id=race_id),
@@ -287,17 +287,12 @@ def test_service_keeps_race_conditions_when_bias_labels_are_published():
                         bracket_number=1,
                         horse_number=1,
                         horse_name="エフォートレス",
-                        horse_id="h1",
+                        horse_id="2019102437",
                     )
                 ],
             )
 
-    class Jra:
-        def get_race_card(self, race_id: str):
-            return None
-
     service = RaceService()
-    service._netkeiba_scraper = Netkeiba()  # type: ignore[assignment]
     service._jra_scraper = Jra()  # type: ignore[assignment]
     service._day_of_bias = DayOfBiasClient(JRAScraper(http_client=pages))  # type: ignore[arg-type]
     card = service.get_race_card("202606040811")

@@ -401,43 +401,9 @@ def quotes_from_result_api(
     race_id: str,
     bet_type: BetType,
 ) -> list[OddsQuote]:
-    """Quotes from a netkeiba odds API body the page itself loaded.
-
-    Only ``status`` ``result`` with a non-empty odds map. A pre-race payload
-    contributes nothing. The quote ``source`` stays the fetch that loaded the
-    body. Popularity is the third field when that field is a rank.
-    """
-    if not odds_api_is_final_payload(page.body):
-        return []
-    payload = _json_object(page.body)
-    if payload is None:
-        return []
-    from backend.scrapers.netkeiba_odds_scraper import (
-        parse_netkeiba_sanrenpuku_odds,
-        parse_netkeiba_umaren_odds,
-        parse_netkeiba_wide_odds,
-    )
-
-    parsers = {
-        "wide": parse_netkeiba_wide_odds,
-        "umaren": parse_netkeiba_umaren_odds,
-        "sanrenpuku": parse_netkeiba_sanrenpuku_odds,
-    }
-    parser = parsers.get(bet_type)
-    if parser is None:
-        return []
-    snapshot = parser(payload, race_id, fetched_at=page.fetched_at)
-    if snapshot.race_phase != "post":
-        return []
-    tagged = _as_odds_source(page.source)
-    quotes: list[OddsQuote] = []
-    for quote in snapshot.quotes:
-        if quote.bet_type != bet_type:
-            continue
-        if quote.source != tagged:
-            quote = quote.model_copy(update={"source": tagged})
-        quotes.append(quote)
-    return quotes
+    """Odds API bodies are not a JRA source. Nothing is copied from them."""
+    del page, race_id, bet_type
+    return []
 
 
 def missing_market_warning(quotes: list[OddsQuote] | None) -> str | None:

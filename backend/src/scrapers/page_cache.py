@@ -41,7 +41,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from backend.scrapers.final_odds import has_price_text, odds_api_is_replayable
-from backend.scrapers.netkeiba_scraper import result_html_is_final, result_html_is_partial
 from backend.scrapers.page_fallback import looks_like_forbidden_page, looks_like_login_wall
 from backend.scrapers.track_freshness import parse_race_day, should_bypass_page_cache
 from backend.utils.date_utils import TOKYO, tokyo_now
@@ -124,11 +123,13 @@ def _result_replayable(url: str, body: str) -> bool:
         return odds_api_is_replayable(body)
     if "odds/index.html" in url:
         return has_price_text(body)
+    if "accessS.html" in url:
+        from backend.scrapers.jra_results import result_page_is_replayable
+
+        return result_page_is_replayable(body)
     if "result.html" not in url:
         return True
-    if result_html_is_partial(body):
-        return False
-    return result_html_is_final(body)
+    return False
 
 
 def _request_text(url: str, params: dict | None) -> str:

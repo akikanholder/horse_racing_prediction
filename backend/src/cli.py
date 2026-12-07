@@ -92,11 +92,13 @@ def _jra_fetch_flags() -> argparse.ArgumentParser:
         choices=["html", "headless", "auto"],
         default="html",
         help=(
-            "JRA公式と南関（nar.netkeiba.com）の取得。"
-            "html は HTTP。headless はブラウザ。auto は HTML のあと JSON、同一サイト、ヘッドレス。"
-            "JRA公式の 403・429・captcha・チャレンジは共有ゲートが最大5回再試行する。"
-            "待つのは --wait-cooldown のときだけ。それ以外は次に試せる時刻を残して戻る。"
-            "netkeiba など JRA 以外は 1 回目で止める。401 は再試行しない"
+            "JRA公式の取得。html は HTTP。headless はブラウザ。auto は HTML のあと JSON、同一サイト、ヘッドレス。"
+            "拒否のあとにヘッドレスへは切り替えない。"
+            "JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分の間隔で最大5回、同じリクエストを開き直す。"
+            "5回失敗したらサイト全体を停止し、host-state resume <host> --confirm まで再開しない。"
+            "JRA以外（netkeiba を含む）は初回で停止。401（ログイン画面）は再試行しない。"
+            "User-Agent の差し替えや captcha の解決はしない。"
+            "待つのは --wait-cooldown のときだけ"
         ),
     )
     flags.add_argument(
@@ -121,7 +123,9 @@ def _track_stopped(results: dict[str, Any]) -> None:
     refused = {"captcha", "challenge", "login", "http_403", "http_429"}
 
     def stopped(info: Any) -> bool:
-        return getattr(info, "blocked_reason", None) in refused or getattr(info, "http_status", None) in {
+        return getattr(info, "blocked_reason", None) in refused or getattr(
+            info, "http_status", None
+        ) in {
             401,
             403,
             429,
@@ -160,14 +164,16 @@ def _refuse_jra_only(race_id: str | None) -> None:
 
 
 def _add_circuit(parser: argparse.ArgumentParser) -> None:
-    """``auto`` reads a NAR race_id as 南関. ``nar`` forces that host. ``jra`` keeps the JRA path."""
+    """南関は選べない。南関形の race id は未対応として返す。"""
     parser.add_argument(
         "--circuit",
-        choices=["auto", "jra", "nar"],
+        choices=["auto", "jra"],
         default="auto",
         help=(
-            "auto は race_id が南関（年+場+月日+R）なら nar.netkeiba.com。"
-            "nar はそのホスト。jra は今までの中央競馬。403・429・captcha は取り直さない"
+            "中央競馬（JRA公式）だけ。auto も jra も同じ。"
+            "南関の race id は未対応。nar は選べない。"
+            "JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分で最大5回開き直す。"
+            "401（ログイン画面）は再試行しない"
         ),
     )
 
@@ -184,7 +190,7 @@ def _add_id_check(parser: argparse.ArgumentParser) -> None:
         "--venue",
         dest="expect_venue",
         default=None,
-        help="照合する競馬場。--date と一緒に渡す。一覧が 403 のときは取り直さない",
+        help="照合する競馬場。--date と一緒に渡す。401（ログイン画面）は再試行しない",
     )
 
 
@@ -336,57 +342,9 @@ def cmd_race_card(args):
 
 
 def cmd_horse(args):
-    """Get horse information."""
-    _refuse_jra_only(args.horse_id)
-    with _open_service(RaceService, args) as service:
-        horse = service.get_horse_info(args.horse_id)
-        if not horse:
-            print(
-                f"馬 {args.horse_id} が見つかりません", file=sys.stderr if args.json else sys.stdout
-            )
-            return
-        if args.json:
-            print_json(horse)
-            return
-
-        print(f"\n=== 競走馬情報: {horse.horse_name} ===")
-        print(f"馬ID: {horse.horse_id}")
-        print(f"性別: {horse.sex}")
-        print(f"取得時刻: {horse.fetched_at}")
-        print(f"近走取得: {horse.runs_fetched}走")
-        if horse.source:
-            print(f"近走ソース: {horse.source}")
-        if horse.login_required_for_more is True:
-            print("続きの成績: ログインが必要")
-        elif horse.login_required_for_more is False:
-            print("続きの成績: ログインは不要")
-        if horse.birth_year:
-            print(f"生年: {horse.birth_year}年")
-        _print_pedigree(horse)
-        _print_running_style(horse.running_style)
-        _print_track_bias(horse.track_bias)
-        _print_training(horse.training)
-        if horse.trainer_name:
-            print(f"調教師: {horse.trainer_name}")
-        if horse.training_center:
-            print(f"所属: {horse.training_center}")
-        if horse.total_races is None and horse.total_wins is None:
-            print("通算成績: 不明")
-        else:
-            races = "-" if horse.total_races is None else horse.total_races
-            wins = "-" if horse.total_wins is None else horse.total_wins
-            print(f"通算成績: {races}戦{wins}勝")
-        if horse.total_earnings is not None:
-            print(f"獲得賞金: {horse.total_earnings}万円")
-        if horse.warning:
-            print(f"警告: {horse.warning}")
-
-        print("\n--- 近走成績（過去走。今走の結果ではない） ---")
-        if not horse.performances:
-            print("なし")
-        for perf in horse.performances[:5]:
-            result = f"{perf.rank}着" if perf.rank else "---"
-            print(f"{_format_performance(perf)} → {result}")
+    """Horse pages are not available until the JRA horse page is added."""
+    del args
+    print("horse page is not supported until the JRA horse page is added")
 
 
 def _print_pedigree(horse: Horse) -> None:
@@ -599,7 +557,9 @@ def cmd_track(args):
         going = course.condition.value if course is not None else "不明"
         print(f"[nar] {place} 天候: {info.weather.value} 馬場: {going}")
         if info.post_time:
-            print(f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})")
+            print(
+                f"  発走: {info.post_time} ({info.post_time_source}, {info.post_time_fetched_at})"
+            )
         if info.warning:
             print(f"  警告: {info.warning}")
         _exit_if_blocked(info)
@@ -1306,7 +1266,10 @@ def _fetch_final_win_odds(args, race_ids: list[str]) -> FinalWinOdds:
         for index, race_id in enumerate(race_ids):
             try:
                 settled = service.get_settled_race_result(race_id)
-            except Exception:
+            except Exception as exc:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(exc)
                 logger.exception("final win odds fetch failed for %s", race_id)
                 bundle.race_warning[race_id] = f"final win odds fetch failed for {race_id}"
                 continue
@@ -1464,13 +1427,7 @@ def cmd_host_state_history(args: Any) -> None:
         print("記録はありません")
         return
     for row in rows:
-        print(
-            " ".join(
-                f"{key}={value}"
-                for key, value in row.items()
-                if value is not None
-            )
-        )
+        print(" ".join(f"{key}={value}" for key, value in row.items() if value is not None))
 
 
 def cmd_venues(args):
@@ -1502,12 +1459,13 @@ def main():
 
     race_id_parser = subparsers.add_parser(
         "race-id",
-        help="日付と競馬場から netkeiba / JRA のレースIDを出す",
+        help="日付と競馬場から JRA のレースIDを出す",
         description=(
             "その日の開催一覧（回・日）から race id を読む。日付の桁から回・日は作らない。"
             "例: race-id 2026-11-01 東京 11。"
             "競馬場とレース番号を省くとその日のレースを全部出す。"
-            "403、captcha、ログインは止め、取り直さない。無い id は null と warning。"
+            "JRA公式の 403・429・captcha・チャレンジは最大5回開き直す。401（ログイン画面）は再試行しない。"
+            "無い id は null と warning。"
         ),
     )
     race_id_parser.add_argument("date", help="開催日。YYYY-MM-DD または YYYYMMDD")
@@ -1539,9 +1497,9 @@ def main():
             "内外とペースは accessD/JRADB と JRA 馬場情報にそのラベルがあるときだけ。"
             "外回り・使用コース・芝の傷み・オッズからは作らず、無いときは null。"
             "各馬の status は entered / scratched（取消）/ excluded（除外）/ unknown。"
-            "status_label はページの文字のまま。JRA を優先し、無ければ netkeiba。"
-            "南関の race_id（例: 202645111011）は nar.netkeiba.com。"
-            "accessD と JRA の当日バイアスは使わない。馬場の不 は 不良、印字は track_condition_raw。"
+            "status_label はページの文字のまま。取得元は JRA の accessD。"
+            "南関の race id は未対応で、ネットには出ない。"
+            "馬場の不 は 不良、印字は track_condition_raw。"
         ),
     )
     card_parser.add_argument("race_id", help="レースID。南関は年+場コード+月日+R")
@@ -1593,7 +1551,7 @@ def main():
     track_parser.add_argument(
         "--wait-fresh",
         action="store_true",
-        help="今日の開催で測定日がそれより前のときだけ取り直す。403 とログインは取り直さない",
+        help="今日の開催で測定日がそれより前のときだけ取り直す。401（ログイン画面）は再試行しない",
     )
     track_parser.add_argument(
         "--retry-interval",
@@ -1617,7 +1575,7 @@ def main():
             "確定した1レースの全頭の着順と払戻。マーク×着順の事後ログ用。"
             "取消・除外・中止・失格は rank を null のまま status で区別する。"
             "cli horse の近走成績ではなく、レース前の期待値の入力に混ぜない。"
-            "南関は nar.netkeiba.com の結果。JRA の払戻突き合わせはしない。"
+            "取得元は JRA の accessS。払戻もこのページが主。南関の race id は未対応。"
             "枠連・枠単・馬単・3連単は表が同じ形ならそのまま載せる。"
         ),
     )
@@ -1627,7 +1585,7 @@ def main():
     result_parser.add_argument(
         "--wait-complete",
         action="store_true",
-        help="着順が出走頭数に揃うまで取り直す。403 とログインは取り直さない",
+        help="着順が出走頭数に揃うまで取り直す。401（ログイン画面）は再試行しない",
     )
     result_parser.add_argument(
         "--retry-interval",
@@ -1649,14 +1607,13 @@ def main():
         parents=[jra_flags],
         help="単勝・ワイド・馬連・三連複のオッズを取得",
         description=(
-            "単勝・ワイド・馬連・三連複のオッズ引用。"
-            "encoding は utf-8（オッズAPIのJSON。馬成績ページの EUC-JP ではない）。"
-            "combination は ASCII の馬番（1、3-7、1-2-5）。"
-            "race_phase は pre（API status の yoso と middle。レース前）か "
-            "post（API status の result。レース後の確定）。"
-            "HTTP 400、空の確定オッズ、壊れた JSON は quotes を空にし reason を返す。"
-            "オッズAPIの一時的な 400、408、425、5xx、タイムアウト、接続エラーは待って取り直す。"
-            "401、403、429、captcha、チャレンジは取り直さない。429 はレート制限で、警告にして止める。"
+            "単勝・複勝・ワイド・馬連・三連複のオッズ引用。取得元は JRA公式の accessO。"
+            "encoding は utf-8。combination は ASCII の馬番（1、3-7、1-2-5）。"
+            "取れないレースは status=unavailable、reason は odds_unavailable、"
+            "warning は予想を見送り。"
+            "直近開催より前の最終オッズは final_odds_unavailable。"
+            "JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分で最大5回開き直す。"
+            "401（ログイン画面）は再試行しない。User-Agent の差し替えや captcha の解決はしない。"
             "odds_phase は forecast（予想オッズ）、provisional（前日暫定）、"
             "live（発売中）、final（確定）。is_official_market は live と final だけ true。"
             "価格は作らない。ページが ---- または 取消 の行は odds を null のまま残す。"
@@ -1786,10 +1743,13 @@ def main():
             "少ない標本も sample_size 付きで残す。計算できない値は null と warning。"
             "入れるのは result_phase が confirmed かつ complete が true のレースだけ。"
             "未確定は races_pending に数え、着順は作らない。"
-            "403、429、ログイン画面は再試行せず、User-Agent の差し替えや captcha はしない。"
-            "429 はレート制限で、http_429 を記録してその先のレースは開かない。"
+            "JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分の間隔で最大5回、"
+            "同じリクエストを開き直す。5回失敗したらサイト全体を停止し、"
+            "host-state resume <host> --confirm まで再開しない。"
+            "JRA以外（netkeiba を含む）は初回で停止。401（ログイン画面）は再試行しない。"
+            "User-Agent の差し替えや captcha の解決はしない。"
             "--today は今日（Asia/Tokyo）の1日。--date もその開催日だけ。"
-            "未確定の result.html と、今日の開催一覧はキャッシュから返さない。"
+            "未確定の accessS はキャッシュから返さない。"
             "--recent-meeting は当日の確定と、同じ競馬場の前開催日だけ。"
         ),
     )
@@ -1839,7 +1799,13 @@ def main():
         "--retries",
         type=int,
         default=2,
-        help="タイムアウト・5xx・接続断だけ再試行する回数。403・429・captcha・ログインは再試行しない",
+        help=(
+            "タイムアウト・5xx・接続断だけ再試行する回数。"
+            "JRA公式の 403・429・captcha・チャレンジは 5・10・20・40・60 分の間隔で最大5回開き直す。"
+            "5回失敗したらサイト全体を停止し、host-state resume <host> --confirm まで再開しない。"
+            "JRA以外（netkeiba を含む）は初回で停止。401（ログイン画面）は再試行しない。"
+            "User-Agent の差し替えや captcha の解決はしない"
+        ),
     )
     trends_parser.add_argument(
         "--concurrency",
@@ -1863,7 +1829,7 @@ def main():
             "EV が書いた予想を開催日ごとの JSONL に残す。"
             "確率、期待値、買うかどうか、金額、rules の中身はこのコマンドでは計算しない。"
             "settle は既存の確定結果の取得が confirmed かつ complete のときだけ result を埋める。"
-            "それ以外は行を変えず、報告する。401 / 403 とログインは取り直さない。"
+            "それ以外は行を変えず、報告する。401（ログイン画面）は再試行しない。"
             "export は馬ごとの確率・予想時オッズ・着順・勝敗。確定オッズは --fetch-final-odds のときだけ。"
             "diff は前日と当日。roi は的中率と回収。欠測は null と warning。金額は作らない。"
         ),

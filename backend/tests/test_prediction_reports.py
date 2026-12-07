@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 from backend.cli import main as cli_main
 from backend.main import app
 from backend.models.race import RacePayout, SettledFinisher, SettledRaceResult
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
 from backend.services.prediction_report import (
     FinalWinOdds,
     diff_editions,
@@ -643,60 +642,6 @@ def test_roi_groups_hits_misses_refunds_and_leaves_wide_unbanded(tmp_path: Path)
         roi_summary(store, _meeting(), _meeting(), odds_bands="5,1")
 
 
-def test_parsed_combination_payouts_are_what_settle_uses(tmp_path: Path):
-    html = """
-    <table class="Payout_Detail_Table">
-      <tr><th>ワイド</th><td class="Result"><ul><li>7</li><li>3</li></ul></td>
-        <td class="Payout"><span>180円</span></td><td class="Ninki"><span>2人気</span></td></tr>
-      <tr><th>馬連</th><td class="Result"><ul><li>3</li><li>7</li></ul></td>
-        <td class="Payout"><span>540円</span></td><td class="Ninki"><span>4人気</span></td></tr>
-      <tr><th>三連複</th><td class="Result"><ul><li>1</li><li>3</li><li>7</li></ul></td>
-        <td class="Payout"><span>1200円</span></td><td class="Ninki"><span>6人気</span></td></tr>
-    </table>
-    """
-    scraper = object.__new__(NetkeibaScraper)
-    payouts, note = NetkeibaScraper._settled_payouts(
-        scraper,
-        BeautifulSoup(html, "lxml"),
-        source="netkeiba_html",
-        fetched_at=FETCHED,
-    )
-    assert [(row.bet_type, row.combination, row.payout) for row in payouts] == [
-        ("ワイド", "7-3", 180),
-        ("馬連", "3-7", 540),
-        ("三連複", "1-3-7", 1200),
-    ]
-    store = _store(tmp_path)
-    store.add(
-        [
-            _sheet(
-                bets=[
-                    _bet("wide", [3, 7], stake=200),
-                    _bet("wide", [1, 2], stake=100),
-                    _bet("quinella", [3, 7], stake=100),
-                    _bet("trio", [1, 3, 7], stake=100),
-                    _bet("trio", [1, 2, 4], stake=100),
-                ]
-            )
-        ]
-    )
-    _settle(
-        store,
-        {
-            RACE_ID: _settled(
-                results=[_finish(7, 1), _finish(3, 2), _finish(1, 3), _finish(2, 4)],
-                payouts=payouts,
-            )
-        },
-    )
-    lines = store.read(_meeting())[0]["result"]["settlement"]["bets"]
-    assert [(line["hit"], line["payout_yen"]) for line in lines] == [
-        (True, 360),
-        (False, 0),
-        (True, 540),
-        (True, 1200),
-        (False, 0),
-    ]
 
 
 def test_cli_and_api_report_commands(

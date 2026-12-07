@@ -7,7 +7,6 @@ from bs4 import BeautifulSoup
 from backend.models.race import Race, RaceCard, RaceEntry, RaceResult
 from backend.scrapers.day_of_bias import not_loaded_publication
 from backend.scrapers.jra_scraper import JRAScraper
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
 from backend.services.race_service import RaceService
 
 
@@ -267,122 +266,6 @@ def _entry(**updates) -> RaceEntry:
     return RaceEntry(**values)
 
 
-def test_race_service_merges_cards_and_keeps_netkeiba_ids():
-    netkeiba_card = RaceCard(
-        race=_race(),
-        entries=[_entry(horse_id="123", jockey_id="9", odds=None, owner_name=None)],
-    )
-    jra_card = RaceCard(
-        race=_race(
-            race_name="秋風ステークス",
-            post_time="15:30",
-            post_time_source="jra_html",
-            prize_money=1870,
-            weight_condition="定量",
-        ),
-        entries=[
-            _entry(horse_id="jra-horse", odds=11.8, owner_name="ライオン", popularity=6),
-            _entry(bracket_number=2, horse_number=2, horse_name="サウンドムーブ"),
-        ],
-    )
-
-    class Netkeiba:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            assert race_id == "202609260611"
-            return netkeiba_card
-
-        def get_race_result(self, race_id: str) -> list[RaceResult]:
-            return [
-                RaceResult(
-                    rank=1,
-                    bracket_number=1,
-                    horse_number=1,
-                    horse_name="エフォートレス",
-                )
-            ]
-
-    class Jra:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            return jra_card
-
-    service = RaceService()
-    service._netkeiba_scraper = Netkeiba()
-    service._jra_scraper = Jra()
-    service._day_of_bias = _OfflineBias()
-
-    card = service.get_race_card("202609260611")
-    assert card is not None
-    assert card.race.race_name == "秋風ステークス"
-    assert card.race.post_time == "15:30+09:00"
-    assert card.race.post_time_source == "jra_html"
-    assert card.race.prize_money == 1870
-    assert card.race.weight_condition == "定量"
-    assert [entry.horse_number for entry in card.entries] == [1, 2]
-    assert card.entries[0].horse_id == "123"
-    assert card.entries[0].jockey_id == "9"
-    assert card.entries[0].odds == 11.8
-    assert card.entries[0].owner_name == "ライオン"
-    assert card.entries[1].horse_name == "サウンドムーブ"
-
-    result = service.get_race_result("202609260611")
-    assert result is not None
-    assert result.race.prize_money == 1870
-    assert result.results[0].rank == 1
-
-
-def test_race_service_uses_the_source_that_succeeds():
-    jra_card = RaceCard(race=_race(race_name="秋風ステークス"), entries=[_entry()])
-
-    class NetkeibaDown:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            raise RuntimeError("netkeiba down")
-
-    class Jra:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            return jra_card
-
-    service = RaceService()
-    service._netkeiba_scraper = NetkeibaDown()
-    service._jra_scraper = Jra()
-    service._day_of_bias = _OfflineBias()
-    card = service.get_race_card("202609260611")
-    assert card is not None
-    assert card.race.race_name == "秋風ステークス"
-
-    class NetkeibaOnly:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            return RaceCard(
-                race=_race(post_time="15:30", post_time_source="netkeiba_html"),
-                entries=[_entry(horse_id="123")],
-            )
-
-    class JraDown:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            raise RuntimeError("jra down")
-
-    service._netkeiba_scraper = NetkeibaOnly()
-    service._jra_scraper = JraDown()
-    card = service.get_race_card("202609260611")
-    assert card is not None
-    assert card.entries[0].horse_id == "123"
-    assert card.race.post_time == "15:30+09:00"
-    assert card.race.post_time_source == "netkeiba_html"
-
-
-def test_live_accessd_cname_shape_parses():
-    scraper = JRAScraper()
-    race = scraper._parse_race_cname("pw01dde1006202604081120260926/09")
-    assert race is not None
-    assert race.venue_code == "06"
-    assert race.race_number == 11
-    assert race.kai == 4
-    assert race.day_number == 8
-    assert race.race_date == date(2026, 9, 26)
-    meeting = scraper._parse_meeting_cname("pw01drl10062026040820260926/0E")
-    assert meeting is not None
-    assert meeting.venue_code == "06"
-    assert meeting.race_date == date(2026, 9, 26)
-
 
 def test_steeplechase_that_switches_turf_to_dirt_stays_an_obstacle():
     html = """
@@ -399,6 +282,3 @@ def test_steeplechase_that_switches_turf_to_dirt_stays_an_obstacle():
     assert distance == 2910
     assert track_type == "障害"
     assert direction is None
-    assert NetkeibaScraper()._extract_distance_info("障2910m (芝 ダート)") == (2910, "障害")
-    assert NetkeibaScraper()._extract_distance_info("芝1600m") == (1600, "芝")
-    assert NetkeibaScraper()._extract_distance_info("ダ1400m") == (1400, "ダート")

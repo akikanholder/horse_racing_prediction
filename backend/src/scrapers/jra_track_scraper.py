@@ -518,6 +518,9 @@ class JRATrackScraper(BaseScraper):
                     url, encoding=self.BABA_ENCODING, headers=dict(FRESH_REQUEST_HEADERS)
                 )
             except Exception as e:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(e)
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 reason = getattr(e, "reason", None)
                 if reason == "captcha":

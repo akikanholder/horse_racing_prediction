@@ -13,7 +13,6 @@ from backend.models.track import (
     Weather,
 )
 from backend.scrapers.jra_track_scraper import JRATrackScraper
-from backend.scrapers.netkeiba_track_scraper import NetkeibaTrackScraper
 from backend.services.track_info_service import TrackInfoService
 
 
@@ -177,37 +176,6 @@ class TestJRATrackScraper:
         assert ("tokyo", "東京") in courses
 
 
-class TestNetkeibaTrackScraper:
-    """Tests for Netkeiba scraper."""
-
-    def test_get_base_url(self):
-        scraper = NetkeibaTrackScraper()
-        assert scraper.get_base_url() == "https://race.netkeiba.com"
-
-    def test_get_track_url_default(self):
-        scraper = NetkeibaTrackScraper()
-        url = scraper.get_track_url()
-        assert url == "https://race.netkeiba.com/race/track.html"
-
-    def test_get_track_url_with_racecourse(self):
-        scraper = NetkeibaTrackScraper()
-        url = scraper.get_track_url("06")
-        assert "jyo=06" in url
-
-    def test_get_track_url_with_date(self):
-        scraper = NetkeibaTrackScraper()
-        url = scraper.get_track_url("06", "20260922")
-        assert "jyo=06" in url
-        assert "kaisai_date=20260922" in url
-
-    def test_get_available_racecourses(self):
-        scraper = NetkeibaTrackScraper()
-        courses = scraper.get_available_racecourses()
-        assert len(courses) == 10
-        assert ("06", "中山") in courses
-        assert ("05", "東京") in courses
-
-
 class TestTrackInfoService:
     """Tests for TrackInfoService."""
 
@@ -237,27 +205,3 @@ class TestJRATrackScraperIntegration:
             assert track_info.racecourse is not None
 
 
-@pytest.mark.integration
-class TestNetkeibaTrackScraperIntegration:
-    """Integration tests for Netkeiba scraper (requires network access)."""
-
-    def test_scrape_default_page(self):
-        with NetkeibaTrackScraper() as scraper:
-            track_info = scraper.scrape()
-            assert track_info.source == "Netkeiba"
-
-
-@pytest.mark.integration
-class TestTrackInfoServiceIntegration:
-    """Integration tests for TrackInfoService (requires network access)."""
-
-    def test_get_track_info_from_both_sources(self):
-        with TrackInfoService() as service:
-            results = service.get_track_info()
-            assert "jra" in results or "netkeiba" in results
-
-    def test_get_track_info_merged(self):
-        with TrackInfoService() as service:
-            results = service.get_track_info(merge=True)
-            if len(results) > 1:
-                assert "merged" in results

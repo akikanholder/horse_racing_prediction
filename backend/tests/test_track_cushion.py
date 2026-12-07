@@ -11,8 +11,6 @@ import requests
 from backend.cli import cmd_race_card, cmd_track
 from backend.models.race import RaceCard
 from backend.scrapers.jra_track_scraper import JRATrackScraper
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
-from backend.scrapers.netkeiba_track_scraper import NetkeibaTrackScraper
 from backend.scrapers.page_fallback import headless_browser_installed, render_headless
 from backend.services.track_info_service import TrackInfoService
 
@@ -723,239 +721,24 @@ def test_cushion_fragment_403_stops_before_headless():
     assert ACCESSJ not in client.urls
 
 
-def test_jra_403_falls_back_to_the_netkeiba_public_page():
-    jra = _Gets(errors={BABA_TOKYO: _http_error(403), BABA_KYOTO: _http_error(403)})
-    netkeiba = _Gets(gets={NK_TRACK: _nk_tokyo(kyoto_first=True)})
-    service = TrackInfoService(
-        jra_scraper=JRATrackScraper(http_client=jra, headless_render=_boom),  # type: ignore[arg-type]
-        netkeiba_scraper=NetkeibaTrackScraper(  # type: ignore[arg-type]
-            http_client=netkeiba, headless_render=_boom
-        ),
-    )
-    results = service.get_track_info(racecourse="東京", date="20261012", sources=["jra"])
-    assert set(results) == {"jra", "netkeiba"}
-    assert results["jra"].warning == JRATrackScraper.BABA_403
-    assert results["jra"].racecourse is None
-    assert results["jra"].turf is not None
-    assert results["jra"].turf.cushion is None
-    assert jra.urls == [BABA_TOKYO, BABA_KYOTO]
-    copied = results["netkeiba"]
-    assert copied.racecourse == "東京"
-    assert copied.turf is not None and copied.turf.cushion is not None
-    assert copied.turf.cushion.value == 9.6
-    assert copied.turf.cushion.grade is None
-    assert copied.turf.cushion.source == "netkeiba_html"
-    assert copied.turf.cushion.fetched_at is not None
-    assert copied.turf.cushion.fetched_at.utcoffset() == timedelta(hours=9)
-    assert copied.turf.moisture is not None
-    assert copied.turf.moisture.goal_front == 13.2
-    assert copied.turf.moisture.fourth_corner == 11.8
-    assert copied.turf.moisture.source == "netkeiba_html"
-    assert copied.turf.condition.value == "良"
-    assert copied.turf.condition_source == "netkeiba_html"
-    assert copied.dirt is not None
-    assert copied.dirt.condition.value == "稍重"
-    assert copied.weather.value == "晴"
-    assert copied.weather_source == "netkeiba_html"
-    assert copied.post_time == "15:40+09:00"
-    assert copied.post_time_source == "netkeiba_html"
-    assert copied.post_time_fetched_at == copied.turf.cushion.fetched_at
-    assert "10.7" not in _json_without_clocks(copied)
-    assert netkeiba.urls == [NK_TRACK]
 
 
-def test_successful_jra_cushion_does_not_call_netkeiba():
-    jra = _Gets(gets={BABA_TOKYO: _tokyo_measured(), BABA_KYOTO: _baba("京都")})
-    netkeiba = _Gets(gets={NK_TRACK_OPEN: _nk_tokyo()})
-    service = TrackInfoService(
-        jra_scraper=JRATrackScraper(http_client=jra, headless_render=_boom),  # type: ignore[arg-type]
-        netkeiba_scraper=NetkeibaTrackScraper(  # type: ignore[arg-type]
-            http_client=netkeiba, headless_render=_boom
-        ),
-    )
-    results = service.get_track_info(racecourse="東京", sources=["jra"])
-    assert set(results) == {"jra"}
-    assert results["jra"].turf is not None and results["jra"].turf.cushion is not None
-    assert results["jra"].turf.cushion.value == 9.8
-    assert results["jra"].turf.cushion.source == "jra_html"
-    assert netkeiba.urls == []
 
 
-def test_script_date_does_not_become_the_meeting_day():
-    script_only = """
-    <html><body>
-      <script>var built = "2026/04/02";</script>
-      <ul><li class="Active">東京</li></ul>
-      <span class="TrackTabArea00 Jyo_05">
-        <div class="TrackTurf01"><div class="CourseData">天候：晴 馬場：良</div></div>
-      </span>
-    </body></html>
-    """
-    chosen = """
-    <html><body>
-      <script>var built = "2026/04/02";</script>
-      <a class="Active" href="track.html?kaisai_date=20261018">10月18日</a>
-      <ul><li class="Active">東京</li></ul>
-      <span class="TrackTabArea00 Jyo_05">
-        <div class="TrackTurf01"><div class="CourseData">天候：晴 馬場：良</div></div>
-      </span>
-    </body></html>
-    """
-    client = _Gets(gets={NK_TRACK_OPEN: script_only})
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape("05")  # type: ignore[arg-type]
-    assert info.date is None
-    assert info.racecourse == "東京"
-
-    client = _Gets(gets={NK_TRACK_OPEN: chosen})
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape("05")  # type: ignore[arg-type]
-    assert info.date == datetime(2026, 10, 18)
-    assert info.racecourse == "東京"
 
 
-def test_netkeiba_403_does_not_render_or_invent_a_number():
-    client = _Gets(errors={NK_TRACK_OPEN: _http_error(403)})
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape("05")  # type: ignore[arg-type]
-    assert info.warning == NetkeibaTrackScraper.TRACK_403
-    assert info.http_status == 403
-    assert info.login_required is False
-    assert info.racecourse is None
-    assert info.turf is not None
-    assert info.turf.cushion is None
-    assert info.post_time is None
-    assert client.urls == [NK_TRACK_OPEN]
 
 
-def test_netkeiba_login_wall_stops_the_chain():
-    html = """
-    <html><head><title>ログイン</title></head><body>
-      <input type="password" name="password">
-      <li class="Active">東京</li>
-      <div class="CushionData">9.9</div>
-      <p>15:40発走</p>
-    </body></html>
-    """
-    client = _Gets(gets={NK_TRACK_OPEN: html})
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape("05")  # type: ignore[arg-type]
-    assert info.warning == NetkeibaTrackScraper.TRACK_LOGIN
-    assert info.racecourse is None
-    assert info.post_time is None
-    dumped = _json_without_clocks(info)
-    assert "9.9" not in dumped
-    assert "15:40" not in dumped
-    stamped = info.model_copy(update={"scraped_at": datetime.fromisoformat("2026-10-22T15:40:01")})
-    assert "15:40" not in _json_without_clocks(stamped)
-    assert "15:40" in stamped.model_dump_json()
 
 
-def test_embedded_json_supplies_the_number_and_a_printed_grade():
-    html = """
-    <html><body>
-      <li class="Active">東京</li>
-      <div class="TrackTurf01"><div class="CushionData"></div></div>
-      <script type="application/json">{"cushion_value": 9.6, "grade": "標準"}</script>
-    </body></html>
-    """
-    client = _Gets(gets={NK_TRACK_OPEN: html})
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape(  # type: ignore[arg-type]
-        "05", fetched_at=PINNED
-    )
-    assert info.turf is not None and info.turf.cushion is not None
-    assert info.turf.cushion.value == 9.6
-    assert info.turf.cushion.grade == "標準"
-    assert info.turf.cushion.source == "netkeiba_js"
-    assert info.turf.cushion.fetched_at == PINNED
-    assert client.urls == [NK_TRACK_OPEN]
 
 
-def test_json_number_does_not_invent_a_grade():
-    html = """
-    <html><body>
-      <li class="Active">東京</li>
-      <div class="TrackTurf01"><div class="CushionData"></div></div>
-      <script type="application/json">{"cushion_value": 9.6}</script>
-    </body></html>
-    """
-    info = NetkeibaTrackScraper(  # type: ignore[arg-type]
-        http_client=_Gets(gets={NK_TRACK_OPEN: html}), headless_render=_boom
-    ).scrape("05")
-    assert info.turf is not None and info.turf.cushion is not None
-    assert info.turf.cushion.value == 9.6
-    assert info.turf.cushion.grade is None
-    assert info.turf.cushion.source == "netkeiba_js"
 
 
-def test_same_site_url_the_page_calls_supplies_the_number():
-    html = """
-    <html><body>
-      <li class="Active">東京</li>
-      <div class="TrackTurf01"><div class="CushionData"></div></div>
-      <script>url: '/api/track_result?jyo=05'</script>
-    </body></html>
-    """
-    client = _Gets(
-        gets={
-            NK_TRACK_OPEN: html,
-            NK_API: '{"cushion_value": 9.6}',
-        }
-    )
-    info = NetkeibaTrackScraper(http_client=client, headless_render=_boom).scrape(  # type: ignore[arg-type]
-        "05", fetched_at=PINNED
-    )
-    assert info.turf is not None and info.turf.cushion is not None
-    assert info.turf.cushion.value == 9.6
-    assert info.turf.cushion.source == "netkeiba_js"
-    assert info.turf.cushion.fetched_at == PINNED
-    assert client.urls == [NK_TRACK_OPEN, NK_API]
 
 
-def test_headless_render_fills_an_empty_cushion_slot():
-    html = """
-    <html><body>
-      <li class="Active">東京</li>
-      <div class="TrackTurf01"><div class="CushionData"></div></div>
-    </body></html>
-    """
-    seen: list[str] = []
-
-    def render(url: str) -> str:
-        seen.append(url)
-        return """
-        <html><body>
-          <div class="TrackTurf01"><div class="CushionData">9.6</div></div>
-        </body></html>
-        """
-
-    info = NetkeibaTrackScraper(  # type: ignore[arg-type]
-        http_client=_Gets(gets={NK_TRACK_OPEN: html}),
-        headless_render=render,
-    ).scrape("05", fetched_at=PINNED)
-    assert seen == [NK_TRACK_OPEN]
-    assert info.turf is not None and info.turf.cushion is not None
-    assert info.turf.cushion.value == 9.6
-    assert info.turf.cushion.grade is None
-    assert info.turf.cushion.source == "headless"
-    assert info.turf.cushion.fetched_at == PINNED
 
 
-def test_missing_headless_browser_warns_and_leaves_cushion_null(monkeypatch):
-    monkeypatch.setattr(
-        "backend.scrapers.page_fallback.headless_browser_installed",
-        lambda: False,
-    )
-    html = """
-    <html><body>
-      <li class="Active">東京</li>
-      <div class="TrackTurf01"><div class="CushionData"></div></div>
-    </body></html>
-    """
-    info = NetkeibaTrackScraper(  # type: ignore[arg-type]
-        http_client=_Gets(gets={NK_TRACK_OPEN: html}),
-        headless_render="auto",
-    ).scrape("05")
-    assert info.turf is not None
-    assert info.turf.cushion is None
-    assert info.warning is not None
-    assert "headless browser is not installed" in info.warning
 
 
 @pytest.mark.skipif(
@@ -973,82 +756,7 @@ def test_installed_headless_browser_renders_a_local_track_page(tmp_path: Path):
     assert "15:40発走" in rendered
 
 
-def test_shutuba_post_time_uses_the_tokyo_offset():
-    html = """
-    <html><body>
-      <h1 class="RaceName">毎日王冠</h1>
-      <div class="RaceData01">15:45発走 / 芝1800m / 天候:曇 / 馬場:良</div>
-      <div class="RaceData02"><span>4回</span><span>東京</span><span>2日目</span></div>
-    </body></html>
-    """
-    url = f"{NetkeibaScraper.BASE_URL}/race/shutuba.html"
-    scraper = NetkeibaScraper(http_client=_Gets(gets={url: html}))  # type: ignore[arg-type]
-    card = scraper.get_race_card("202605040211")
-    assert card is not None
-    assert card.race.post_time == "15:45+09:00"
-    assert card.race.post_time_source == "netkeiba_html"
-    assert card.race.post_time_fetched_at is not None
-    assert card.race.post_time_fetched_at.utcoffset() == timedelta(hours=9)
-
-    bare = html.replace("15:45発走", "15:45")
-    quiet = NetkeibaScraper(http_client=_Gets(gets={url: bare})).get_race_card(  # type: ignore[arg-type]
-        "202605040211"
-    )
-    assert quiet is not None
-    assert quiet.race.post_time is None
-    assert quiet.race.post_time_source is None
 
 
-def test_cli_prints_post_time_on_the_race_card(capsys, monkeypatch):
-    html = """
-    <html><body>
-      <h1 class="RaceName">毎日王冠</h1>
-      <div class="RaceData01">15:45発走 / 芝1800m / 天候:曇</div>
-      <div class="RaceData02"><span>4回</span><span>東京</span><span>2日目</span></div>
-    </body></html>
-    """
-    url = f"{NetkeibaScraper.BASE_URL}/race/shutuba.html"
-    scraper = NetkeibaScraper(http_client=_Gets(gets={url: html}))  # type: ignore[arg-type]
-    card = scraper.get_race_card("202605040211")
-    assert isinstance(card, RaceCard)
-
-    class _Service:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get_race_card(self, race_id: str) -> RaceCard:
-            assert race_id == "202605040211"
-            return card
-
-    monkeypatch.setattr("backend.cli.RaceService", lambda: _Service())
-    cmd_race_card(argparse.Namespace(race_id="202605040211", json=False))
-    text = capsys.readouterr().out
-    assert "発走: 15:45+09:00" in text
-    assert "netkeiba_html" in text
-
-    cmd_race_card(argparse.Namespace(race_id="202605040211", json=True))
-    payload = capsys.readouterr().out
-    assert '"post_time": "15:45+09:00"' in payload
-    assert '"post_time_source": "netkeiba_html"' in payload
 
 
-def test_cli_track_text_prints_cushion_grade_and_post_time(capsys, monkeypatch):
-    jra = _Gets(errors={BABA_TOKYO: _http_error(403), BABA_KYOTO: _http_error(403)})
-    netkeiba = _Gets(gets={NK_TRACK_OPEN: _nk_tokyo()})
-    service = TrackInfoService(
-        jra_scraper=JRATrackScraper(http_client=jra, headless_render="off"),  # type: ignore[arg-type]
-        netkeiba_scraper=NetkeibaTrackScraper(  # type: ignore[arg-type]
-            http_client=netkeiba, headless_render="off"
-        ),
-    )
-    monkeypatch.setattr("backend.cli.TrackInfoService", lambda: service)
-    cmd_track(argparse.Namespace(venue="東京", date=None, merge=False, json=False))
-    text = capsys.readouterr().out
-    assert "クッション値: 9.6" in text
-    assert "硬め" not in text.split("クッション値: 9.6", 1)[1].split("\n", 1)[0]
-    assert "発走: 15:40+09:00" in text
-    assert "netkeiba_html" in text
-    assert "JRA baba returned 403" in text

@@ -6,31 +6,18 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pytest
-import requests
 
 from backend.cli import _print_pedigree, _print_running_style, _print_track_bias
 from backend.models.horse import (
     PEDIGREE_ABSENT,
-    PEDIGREE_FETCH_FAILED,
-    PEDIGREE_FORBIDDEN,
-    PEDIGREE_INCOMPLETE,
-    PEDIGREE_LOGIN,
-    PEDIGREE_SOURCE_BOTH,
-    PEDIGREE_SOURCE_PED,
-    PEDIGREE_SOURCE_PROFILE,
-    PEDIGREE_TABLE_MALFORMED,
-    PEDIGREE_TABLE_NOT_FOUND,
     Horse,
     HorsePerformance,
-    Pedigree,
-    PedigreeHorse,
 )
 from backend.models.race import (
     TRACK_BIAS_NOT_LOADED,
     TRACK_BIAS_UNAVAILABLE,
     Race,
     RaceCard,
-    RaceEntry,
 )
 from backend.models.running_style import (
     STYLE_FIELD_SIZE_UNAVAILABLE,
@@ -40,13 +27,6 @@ from backend.models.running_style import (
     classify_early_call,
     derive_running_style,
 )
-from backend.models.training import TRAINING_NOT_ON_KEIBABOOK, unavailable_training
-from backend.scrapers.day_of_bias import (
-    TRACK_BIAS_NOT_PUBLISHED,
-    DayOfBiasPublication,
-)
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
-from backend.services.race_service import RaceService
 
 FIXTURES = Path(__file__).parent / "fixtures"
 HORSE_ID = "2019105283"
@@ -84,10 +64,6 @@ class _Pages:
         return page
 
 
-def _horse(profile: str | Exception, result: str | Exception, ped: str | Exception):
-    client = _Pages(profile, result, ped)
-    scraper = NetkeibaScraper(http_client=client)  # type: ignore[arg-type]
-    return scraper.get_horse_info(HORSE_ID, fetched_at=FETCHED_AT), client
 
 
 def _run(
@@ -114,233 +90,24 @@ def _repeat(run: HorsePerformance, count: int) -> list[HorsePerformance]:
     return [run.model_copy() for _ in range(count)]
 
 
-def test_ped_page_fills_sire_dam_and_damsire_without_the_decoy():
-    horse, client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result.html"),
-        _load("netkeiba_horse_ped.html"),
-    )
-    assert horse is not None
-    pedigree = horse.pedigree
-    assert pedigree is not None
-    assert pedigree.sire is not None
-    assert pedigree.sire.name == "ハーツクライ"
-    assert pedigree.sire.horse_id == "2001103038"
-    assert pedigree.dam is not None
-    assert pedigree.dam.name == "ダストアンドダイヤモンズ"
-    assert pedigree.dam.horse_id == "000a0137a4"
-    assert pedigree.damsire is not None
-    assert pedigree.damsire.name == "Vindication"
-    assert pedigree.damsire.horse_id == "000a010544"
-    assert pedigree.source == PEDIGREE_SOURCE_PED
-    assert pedigree.warning is None
-    assert horse.sire_name == "ハーツクライ"
-    assert horse.sire_id == "2001103038"
-    assert horse.dam_name == "ダストアンドダイヤモンズ"
-    assert horse.damsire_name == "Vindication"
-    dumped = pedigree.model_dump()
-    assert "キタサンブラック" not in str(dumped)
-    assert "誤読父" not in str(dumped)
-    ped_call = next(call for call in client.calls if "/horse/ped/" in call[0])
-    assert ped_call[0] == f"https://db.netkeiba.com/horse/ped/{HORSE_ID}/"
-    from backend.utils.host_policy import tool_user_agent
-
-    assert ped_call[1]["User-Agent"] == tool_user_agent()
-    assert ped_call[1]["Referer"] == f"https://db.netkeiba.com/horse/{HORSE_ID}/"
-    style = horse.running_style
-    assert style is not None
-    assert style.label is None
-    assert style.counts["追込"] == 2
-    assert style.sample_size == 2
-    assert style.unusable_runs == 1
-    assert style.warning == STYLE_SAMPLE_TOO_SMALL
-    assert style.data_sufficiency == "insufficient"
-    assert horse.track_bias.inside_outside is None
-    assert horse.track_bias.pace_bias is None
-    assert horse.track_bias.venue is None
-    assert horse.track_bias.warning == TRACK_BIAS_UNAVAILABLE
 
 
-def test_absent_pedigree_page_does_not_read_the_race_name():
-    horse, _client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result_empty.html"),
-        _load("netkeiba_horse_ped_absent.html"),
-    )
-    assert horse is not None
-    pedigree = horse.pedigree
-    assert pedigree is not None
-    assert pedigree.sire is None
-    assert pedigree.dam is None
-    assert pedigree.damsire is None
-    assert pedigree.source is None
-    assert pedigree.warning == PEDIGREE_TABLE_NOT_FOUND
-    assert horse.sire_name is None
-    assert horse.dam_name is None
-    assert horse.damsire_name is None
-    assert "キタサンブラック" not in str(pedigree.model_dump())
 
 
-def test_malformed_pedigree_table_is_not_parsed():
-    horse, _client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result_empty.html"),
-        _load("netkeiba_horse_ped_malformed.html"),
-    )
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is None
-    assert horse.pedigree.warning == PEDIGREE_TABLE_MALFORMED
-    assert horse.sire_name is None
 
 
-def test_pedigree_403_is_not_a_generic_miss():
-    response = requests.Response()
-    response.status_code = 403
-    horse, client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result_empty.html"),
-        requests.HTTPError("403 Client Error", response=response),
-    )
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is None
-    assert horse.pedigree.warning == PEDIGREE_FORBIDDEN
-    assert sum(1 for url, _headers in client.calls if "/horse/ped/" in url) == 1
 
 
-def test_pedigree_login_wall_status_is_not_retried():
-    response = requests.Response()
-    response.status_code = 401
-    horse, client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result_empty.html"),
-        requests.HTTPError("401 Client Error", response=response),
-    )
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.warning == PEDIGREE_LOGIN
-    assert sum(1 for url, _headers in client.calls if "/horse/ped/" in url) == 1
 
 
-def test_pedigree_fetch_failure_stays_empty():
-    horse, _client = _horse(
-        _load("netkeiba_horse_profile.html"),
-        _load("netkeiba_horse_result_empty.html"),
-        requests.RequestException("timeout"),
-    )
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is None
-    assert horse.pedigree.dam is None
-    assert horse.pedigree.warning == PEDIGREE_FETCH_FAILED
-    assert horse.warning != PEDIGREE_FETCH_FAILED
 
 
-def test_profile_names_are_kept_when_the_ped_page_disagrees():
-    profile = """
-    <div class="horse_title"><h1>保持馬</h1><p class="txt_01">牡</p></div>
-    <table class="db_prof_table">
-      <tr><th>父</th><td>父馬</td></tr>
-      <tr><th>母</th><td>母馬</td></tr>
-    </table>
-    """
-    ped = """
-    <table class="blood_table">
-      <tr>
-        <td rowspan="2"><a href="https://db.netkeiba.com/horse/sirenew1/">別父</a></td>
-        <td><a href="https://db.netkeiba.com/horse/gsid1/">祖父</a></td>
-      </tr>
-      <tr><td><a href="https://db.netkeiba.com/horse/gmid1/">祖母</a></td></tr>
-      <tr>
-        <td rowspan="2"><a href="https://db.netkeiba.com/horse/damid1/">母馬</a></td>
-        <td rowspan="2"><a href="https://db.netkeiba.com/horse/dsid1/">母父馬</a></td>
-      </tr>
-      <tr><td><a href="https://db.netkeiba.com/horse/ddid1/">母母</a></td></tr>
-    </table>
-    """
-    horse, _client = _horse(profile, _load("netkeiba_horse_result_empty.html"), ped)
-    assert horse is not None
-    pedigree = horse.pedigree
-    assert pedigree is not None
-    assert pedigree.sire is not None
-    assert pedigree.sire.name == "父馬"
-    assert pedigree.sire.horse_id is None
-    assert pedigree.dam is not None
-    assert pedigree.dam.name == "母馬"
-    assert pedigree.dam.horse_id == "damid1"
-    assert pedigree.damsire is not None
-    assert pedigree.damsire.name == "母父馬"
-    assert pedigree.damsire.horse_id == "dsid1"
-    assert pedigree.source == PEDIGREE_SOURCE_BOTH
-    assert pedigree.warning is None
-    assert "別父" not in str(pedigree.model_dump())
 
 
-def test_complete_profile_does_not_request_the_ped_page():
-    profile = """
-    <div class="horse_title"><h1>揃い馬</h1><p class="txt_01">牝</p></div>
-    <table class="db_prof_table">
-      <tr><th>父</th><td><a href="https://db.netkeiba.com/horse/s1/">父馬</a></td></tr>
-      <tr><th>母</th><td><a href="https://db.netkeiba.com/horse/d1/">母馬</a></td></tr>
-      <tr><th>母父</th><td><a href="https://db.netkeiba.com/horse/ds1/">母父馬</a></td></tr>
-    </table>
-    """
-    horse, client = _horse(profile, _load("netkeiba_horse_result_empty.html"), "<table></table>")
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.source == PEDIGREE_SOURCE_PROFILE
-    assert horse.pedigree.sire is not None
-    assert horse.pedigree.sire.horse_id == "s1"
-    assert horse.pedigree.damsire is not None
-    assert horse.pedigree.damsire.name == "母父馬"
-    assert horse.pedigree.warning is None
-    assert not any("/horse/ped/" in url for url, _headers in client.calls)
 
 
-def test_profile_sire_only_is_incomplete_when_ped_page_has_no_dam():
-    profile = """
-    <div class="horse_title"><h1>片親</h1><p class="txt_01">牡</p></div>
-    <table class="db_prof_table">
-      <tr><th>父</th><td>父だけ</td></tr>
-    </table>
-    """
-    ped = """
-    <table class="blood_table">
-      <tr><td rowspan="2"><a href="https://db.netkeiba.com/horse/s1/">父だけ</a></td><td>x</td></tr>
-      <tr><td>y</td></tr>
-      <tr><td rowspan="2"></td><td></td></tr>
-      <tr><td></td></tr>
-    </table>
-    """
-    horse, _client = _horse(profile, _load("netkeiba_horse_result_empty.html"), ped)
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is not None
-    assert horse.pedigree.sire.name == "父だけ"
-    assert horse.pedigree.dam is None
-    assert horse.pedigree.warning == PEDIGREE_INCOMPLETE
 
 
-def test_compact_blood_table_still_fills_sire_and_dam():
-    profile = """
-    <div class="horse_title"><h1>血統馬</h1><p class="txt_01">牝 栗毛</p></div>
-    <table class="blood"><tr><td><a>キタサンブラック</a><a>マルシェローラ</a></td></tr></table>
-    """
-    horse, _client = _horse(
-        profile,
-        _load("netkeiba_horse_result_empty.html"),
-        _load("netkeiba_horse_ped_absent.html"),
-    )
-    assert horse is not None
-    assert horse.sire_name == "キタサンブラック"
-    assert horse.dam_name == "マルシェローラ"
-    assert horse.damsire_name is None
-    assert horse.pedigree is not None
-    assert horse.pedigree.source == PEDIGREE_SOURCE_PROFILE
-    assert horse.pedigree.warning is None
-    assert horse.pedigree.sire is not None
-    assert horse.pedigree.sire.horse_id is None
 
 
 @pytest.mark.parametrize(
@@ -566,99 +333,6 @@ def test_schedule_race_does_not_invent_track_bias():
     assert race.track_bias is None
 
 
-def test_race_horses_payload_includes_pedigree_style_and_race_bias():
-    performances = _repeat(_run("1-1", 14, 1200, "ダート"), 2)
-
-    class Scraper:
-        def get_race_card(self, race_id: str) -> RaceCard:
-            return RaceCard(
-                race=Race(
-                    race_id=race_id,
-                    race_name="テスト",
-                    race_number=1,
-                    race_date=date(2026, 9, 28),
-                    venue="中山",
-                    distance=1200,
-                    track_type="ダート",
-                    track_condition="稍重",
-                ),
-                entries=[
-                    RaceEntry(
-                        bracket_number=1,
-                        horse_number=1,
-                        horse_name="エイ",
-                        horse_id="h1",
-                        sex="牡",
-                        age=4,
-                    ),
-                    RaceEntry(bracket_number=2, horse_number=2, horse_name="ビー"),
-                ],
-            )
-
-        def get_horse_performances(self, horse_id: str, limit: int = 10):
-            assert horse_id == "h1"
-            assert limit == 5
-            return performances
-
-        def get_pedigree(self, horse_id: str) -> Pedigree:
-            assert horse_id == "h1"
-            return Pedigree(
-                sire=PedigreeHorse(name="父馬", horse_id="s1"),
-                dam=PedigreeHorse(name="母馬", horse_id="d1"),
-                damsire=None,
-                source=PEDIGREE_SOURCE_PED,
-                warning=None,
-            )
-
-    class _Training:
-        def training_for_race(self, race_id: str, race_name: str, horse_names: list[str]):
-            assert race_id == "202609280601"
-            assert race_name == "テスト"
-            return {name: unavailable_training(TRAINING_NOT_ON_KEIBABOOK) for name in horse_names}
-
-        def close(self) -> None:
-            return None
-
-    class _Bias:
-        def publication_for(self, race: Race) -> DayOfBiasPublication:
-            assert race.venue == "中山"
-            return DayOfBiasPublication(
-                inside_outside=None,
-                pace_bias=None,
-                source=None,
-                warning=TRACK_BIAS_NOT_PUBLISHED,
-                data_sufficiency="unavailable",
-            )
-
-    service = RaceService()
-    service._netkeiba_scraper = Scraper()  # type: ignore[assignment]
-    service._training_scraper = _Training()  # type: ignore[assignment]
-    service._day_of_bias = _Bias()  # type: ignore[assignment]
-    horses = service.get_horses_for_race("202609280601")
-    assert len(horses) == 1
-    horse = horses[0]
-    assert horse.sire_name == "父馬"
-    assert horse.dam_name == "母馬"
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is not None
-    assert horse.pedigree.sire.horse_id == "s1"
-    assert horse.pedigree.damsire is None
-    assert horse.running_style is not None
-    assert horse.running_style.label is None
-    assert horse.running_style.sample_size == 2
-    assert horse.running_style.short_distance_front_under_specified is True
-    assert horse.track_bias.going == "稍重"
-    assert horse.track_bias.surface == "ダート"
-    assert horse.track_bias.distance == 1200
-    assert horse.track_bias.inside_outside is None
-    assert horse.track_bias.pace_bias is None
-    assert horse.track_bias.source is None
-    assert horse.track_bias.data_sufficiency == "unavailable"
-    assert horse.track_bias.warning == TRACK_BIAS_NOT_PUBLISHED
-    assert horse.training is not None
-    assert horse.training.workouts == []
-    assert horse.training.warning == TRAINING_NOT_ON_KEIBABOOK
-    assert horse.training.source is None
 
 
 def test_cli_help_documents_pedigree_style_and_bias():
@@ -682,31 +356,3 @@ def test_cli_help_documents_pedigree_style_and_bias():
     assert "accessD/JRADB" in card_help.stdout
 
 
-@pytest.mark.integration
-def test_live_do_deuce_pedigree_comes_from_the_ped_page():
-    with NetkeibaScraper() as scraper:
-        horse = scraper.get_horse_info(HORSE_ID)
-
-    assert horse is not None
-    assert horse.pedigree is not None
-    assert horse.pedigree.sire is not None
-    assert horse.pedigree.sire.name == "ハーツクライ"
-    assert horse.pedigree.sire.horse_id == "2001103038"
-    assert horse.pedigree.dam is not None
-    assert horse.pedigree.dam.name == "ダストアンドダイヤモンズ"
-    assert horse.pedigree.dam.horse_id == "000a0137a4"
-    assert horse.pedigree.damsire is not None
-    assert horse.pedigree.damsire.name == "Vindication (米)"
-    assert horse.pedigree.damsire.horse_id == "000a010544"
-    assert horse.pedigree.warning is None
-    assert horse.pedigree.source == PEDIGREE_SOURCE_PED
-    assert horse.sire_id == "2001103038"
-    style = horse.running_style
-    assert style is not None
-    assert style.sample_size > 0
-    assert set(style.counts) == {"逃げ", "先行", "差し", "追込"}
-    if style.label is not None:
-        assert style.label in {"逃げ", "先行", "差し", "追込"}
-    assert horse.track_bias.inside_outside is None
-    assert horse.track_bias.pace_bias is None
-    assert horse.track_bias.warning == TRACK_BIAS_UNAVAILABLE

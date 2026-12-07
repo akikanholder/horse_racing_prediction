@@ -19,7 +19,6 @@ from backend.models.track import (
     TrackInfo,
     Weather,
 )
-from backend.scrapers.netkeiba_scraper import NetkeibaScraper
 from backend.services.csv_export_service import (
     CsvExportService,
     NoRacesFoundError,
@@ -209,81 +208,6 @@ def test_export_raises_when_date_has_no_races(tmp_path: Path):
     with pytest.raises(NoRacesFoundError):
         service.export_date(TARGET)
     assert not (tmp_path / "2026-09-27").exists()
-
-
-def test_get_races_for_date_filters_and_merges():
-    weekly_only = _race("202609270502", "東京", 2, "週次のみ")
-    shared = _race("202609270501", "東京", 1, "短")
-    detailed = shared.model_copy(update={"race_name": "詳細なレース名", "post_time": "15:40"})
-    other_day = shared.model_copy(
-        update={"race_id": "202609260501", "race_date": date(2026, 9, 26), "race_name": "前日"}
-    )
-
-    class Jra:
-        def get_weekly_race_schedule(self):
-            from backend.models.race import RaceSchedule
-
-            return RaceSchedule(
-                week_start=date(2026, 9, 26),
-                week_end=date(2026, 9, 27),
-                races=[weekly_only, shared, other_day],
-            )
-
-    class Netkeiba:
-        def get_weekly_races(self):
-            from backend.models.race import RaceSchedule
-
-            return RaceSchedule(
-                week_start=date(2026, 9, 26),
-                week_end=date(2026, 9, 27),
-                races=[],
-            )
-
-        def get_races_by_date(self, target_date: date):
-            assert target_date == TARGET
-            return [detailed]
-
-    service = RaceService()
-    service._jra_scraper = Jra()
-    service._netkeiba_scraper = Netkeiba()
-
-    races = service.get_races_for_date(TARGET)
-    by_id = {race.race_id: race for race in races}
-    assert set(by_id) == {"202609270501", "202609270502"}
-    assert by_id["202609270501"].race_name == "詳細なレース名"
-    assert by_id["202609270501"].post_time == "15:40+09:00"
-
-
-def test_netkeiba_races_by_date_uses_requested_date():
-    html = """
-    <div class="RaceList_DataList">
-      <a href="/race/shutuba.html?race_id=202605030811">11R 芝1600m</a>
-      <a href="/race/result.html?race_id=202609020611">阪神 6R ダート1800m</a>
-    </div>
-    """
-
-    class _HTTP:
-        def __init__(self):
-            self.urls: list[str] = []
-
-        def get(self, url, params=None, headers=None, encoding=None):
-            self.urls.append(url)
-            assert params == {"kaisai_date": "20260927"}
-            assert encoding == "utf-8"
-            return html
-
-    http = _HTTP()
-    scraper = NetkeibaScraper(http_client=http, headless_render="off")  # type: ignore[arg-type]
-
-    races = scraper.get_races_by_date(TARGET)
-    assert http.urls == ["https://race.netkeiba.com/top/race_list.html"]
-    by_id = {race.race_id: race for race in races}
-    assert set(by_id) == {"202605030811", "202609020611"}
-    assert all(race.race_date == TARGET for race in races)
-    assert by_id["202609020611"].venue == "阪神"
-    assert by_id["202605030811"].venue == "東京"
-    assert by_id["202605030811"].race_number == 11
-    assert by_id["202605030811"].distance == 1600
 
 
 def test_export_api_writes_csv_and_returns_summary(tmp_path: Path, monkeypatch):

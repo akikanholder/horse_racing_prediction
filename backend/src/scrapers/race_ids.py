@@ -27,7 +27,7 @@ VENUE_CODES: dict[str, str] = {
 VENUE_BY_NAME = {name: code for code, name in VENUE_CODES.items()}
 
 # nar.netkeiba.com race_id venue codes for the four 南関 tracks.
-# Confirmed 2026-11-29 from https://nar.netkeiba.com/racecourse/racecourse_list.html
+# NAR venue codes stay so an old id is recognized and refused. They are not fetched.
 # (jyo_cd on each 競馬場 link). 川崎 45 is also the code in race_id 202645111011
 # and in kaisai_id=2026451110 on the 2026-11-10 race list, both labeled 川崎.
 # These are not JRA codes. JRA parsing still requires 01-10 and kai 1-6.
