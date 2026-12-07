@@ -1,10 +1,11 @@
 """Optional Playwright fetch for JRA public pages.
 
-The browser keeps its own user agent. A 401, 403, captcha, or login wall
-stops the request. This module does not change the user agent, rotate
-proxies, or retry a refusal. Playwright is optional: a missing browser
-falls back to the HTTP client when the caller asked for that, and never
-raises ImportError to the command.
+The context uses the tool User-Agent. A 401, 403, captcha, or login wall
+stops the request. This module does not impersonate a browser, rotate
+proxies, or open a second browser after a refusal. Playwright is optional:
+a missing browser falls back to the HTTP client when the caller asked for
+that, and never raises ImportError to the command. One navigation is one
+request on the shared gate.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from backend.scrapers.page_fallback import (
     looks_like_login_wall,
 )
 from backend.scrapers.track_freshness import cached_copy_warning, fresh_track_headers
+from backend.utils.host_policy import ResponseRefused, host_for_url, tool_user_agent
+from backend.utils.shared_gate import RequestSpec, active_gate
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +90,7 @@ def _denied(status: int | None, body: str) -> AccessBlocked | None:
 
 
 class HeadlessSession:
-    """One Chromium. Own user agent. At least 1.5s between navigations."""
+    """One Chromium. Tool User-Agent. Spacing comes from the shared gate."""
 
     def __init__(self, min_interval: float = MIN_INTERVAL) -> None:
         self.min_interval = min_interval
@@ -115,7 +118,7 @@ class HeadlessSession:
         """GET a public URL. Extra headers are ignored so the UA stays the browser's."""
         del headers, encoding
         target = _with_query(url, params)
-        return self._run(lambda page: self._goto(page, target))
+        return self._run(lambda page: self._goto(page, target), url=target)
 
     def post(
         self,
@@ -127,7 +130,7 @@ class HeadlessSession:
         """POST the public form fields. JRA access pages send ``cname``."""
         del headers, encoding
         fields = data or {}
-        return self._run(lambda page: self._submit(page, url, fields), jra_post=True)
+        return self._run(lambda page: self._submit(page, url, fields), url=url, jra_post=True)
 
     def _browser_or_raise(self) -> Any:
         if self._browser is not None:
@@ -144,15 +147,49 @@ class HeadlessSession:
             raise HeadlessUnavailableError(HEADLESS_UNAVAILABLE) from exc
         return self._browser
 
-    def _pause(self) -> None:
-        elapsed = time.perf_counter() - self._last
-        if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
+    def _run(
+        self,
+        navigate: Callable[[Any], None],
+        *,
+        url: str,
+        jra_post: bool = False,
+    ) -> str:
+        spec = RequestSpec("POST" if jra_post else "GET", url)
 
-    def _run(self, navigate: Callable[[Any], None], *, jra_post: bool = False) -> str:
+        def send(_spec: RequestSpec) -> str:
+            try:
+                return self._navigate(navigate, jra_post=jra_post)
+            except AccessBlocked as blocked:
+                raise ResponseRefused(
+                    str(blocked),
+                    status=blocked.status,
+                    reason=blocked.reason or "http_403",
+                    retry_after=getattr(blocked, "retry_after", None),
+                ) from blocked
+
+        try:
+            if host_for_url(url) is None:
+                return self._navigate(navigate, jra_post=jra_post)
+            return active_gate().transact(spec, send)
+        except ResponseRefused as refused:
+            raise AccessBlocked(
+                refused.status,
+                str(refused),
+                reason=refused.reason if refused.reason in {
+                    "captcha",
+                    "challenge",
+                    "login",
+                    "http_403",
+                    "http_429",
+                } else "http_403",
+                retry_after=refused.retry_after,
+                host=host_for_url(url) if host_for_url(url) else None,
+            ) from refused
+
+    def _navigate(self, navigate: Callable[[Any], None], *, jra_post: bool) -> str:
         browser = self._browser_or_raise()
-        self._pause()
-        page = browser.new_page()
+        context = browser.new_context(user_agent=tool_user_agent())
+        page = context.new_page()
         try:
             navigate(page)
             response = getattr(page, "_last_response", None)
@@ -163,6 +200,7 @@ class HeadlessSession:
         finally:
             self._last = time.perf_counter()
             page.close()
+            context.close()
         blocked = _denied(status if isinstance(status, int) else None, body)
         if blocked is not None:
             raise blocked

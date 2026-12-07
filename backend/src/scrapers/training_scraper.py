@@ -1,21 +1,7 @@
-"""Training clocks from 競馬ブック and speedkeiba.
+"""Parsers for saved 競馬ブック and speedkeiba HTML.
 
-競馬ブックの調教は ``https://p.keibabook.co.jp/cyuou/cyokyo/0/0/{race_id}``。
-列名（5F、半哩、坂路の 4F）が HTML にある。Smart の ``s.keibabook.co.jp`` は
-同じ表だが列名が無いので、位置からハロンは作らない。
-
-匿名の応答に載っている馬だけを埋める。載っていない馬は null と、
-ログインが要るという warning。馬個別の調教履歴 ``/db/uma/{umacd}/crireki`` は
-ログインしたセッションでのみ読む。``umacd`` は出馬表の馬名リンク、または
-馬検索の結果行 / 馬ページに印刷された生年月日が netkeiba と一致するときの
-リンクから取る。netkeiba の馬IDからは作らない。
-
-環境変数が無いときはログインしない。ログインチェックが「ログインしていない」
-のままなら、匿名の結果を維持し、成功したことにはしない。
-
-speedkeiba は今週の重賞記事。時計の行と、ページが印刷した ``(平均)`` と
-``今走`` のラップだけを使う。``好調`` と ``凡走`` はページ自身が
-人気・着順・着差から作った行なのでコピーしない。
+Those sites are not fetched. ``TrainingScraper`` returns
+``TRAINING_NOT_FETCHED`` and does not open a socket.
 """
 
 import logging
@@ -34,16 +20,11 @@ from backend.models.training import (
     SOURCE_KEIBABOOK_SMART,
     SOURCE_SPEEDKEIBA,
     TRAINING_AMBIGUOUS,
-    TRAINING_FETCH_FAILED,
     TRAINING_HISTORY_EMPTY,
     TRAINING_HISTORY_REQUIRES_LOGIN,
-    TRAINING_HORSE_UNAVAILABLE,
-    TRAINING_LOGIN_FAILED,
-    TRAINING_NOT_ON_EITHER,
-    TRAINING_NOT_ON_KEIBABOOK,
+    TRAINING_NOT_FETCHED,
     TRAINING_TABLE_MALFORMED,
     TRAINING_TABLE_NOT_FOUND,
-    TRAINING_UMACD_UNMAPPED,
     PublishedAverage,
     Training,
     TrainingLap,
@@ -472,7 +453,7 @@ def match_speedkeiba_article(race_name: str, articles: list[tuple[str, str]]) ->
 
 
 class TrainingScraper(BaseScraper):
-    """Fetch 調教 HTML and return only clocks that were on the page."""
+    """調教の取得はしない。保存済み HTML のパーサはモジュール関数のまま。"""
 
     ENCODING = "utf-8"
 
@@ -499,310 +480,16 @@ class TrainingScraper(BaseScraper):
         birth_date: date | None = None,
         sex: str | None = None,
     ) -> Training:
-        """speedkeiba by horse name, then keibabook history when login is real.
-
-        Without credentials this stays on speedkeiba. ``umacd`` comes from a
-        search row or profile link whose printed birth matches ``birth_date``.
-        The netkeiba horse id is not an umacd.
-        """
-        if not horse_name or horse_name == "不明":
-            return unavailable_training(TRAINING_HORSE_UNAVAILABLE)
-        speed = self._training_from_speedkeiba(horse_name)
-        login = self._ensure_login()
-        if login != "in":
-            if (
-                login == "failed"
-                and not _has_time(speed)
-                and speed.warning != TRAINING_FETCH_FAILED
-                and speed.warning != TRAINING_TABLE_MALFORMED
-                and speed.warning != TRAINING_AMBIGUOUS
-            ):
-                return unavailable_training(TRAINING_LOGIN_FAILED)
-            return speed
-        umacd = self._resolve_umacd(horse_name, birth_date, sex)
-        if umacd is None:
-            if _has_time(speed) or _kept_summary(speed):
-                return speed
-            if speed.warning in {
-                TRAINING_AMBIGUOUS,
-                TRAINING_TABLE_MALFORMED,
-                TRAINING_FETCH_FAILED,
-            }:
-                return speed
-            return unavailable_training(TRAINING_UMACD_UNMAPPED)
-        history = self._fetch_crireki(umacd)
-        if _has_time(history):
-            return history
-        if history.warning == TRAINING_TABLE_MALFORMED:
-            return history
-        if _has_time(speed) or _kept_summary(speed):
-            return speed
-        if speed.warning == TRAINING_AMBIGUOUS:
-            return speed
-        return history
+        """競馬ブックと speedkeiba には取りにいかない。"""
+        del horse_name, birth_date, sex
+        return unavailable_training(TRAINING_NOT_FETCHED)
 
     def training_for_race(
         self, race_id: str, race_name: str, horse_names: list[str]
     ) -> dict[str, Training]:
-        """Keibabook clocks when that horse is on the page, else a speedkeiba article.
-
-        A logged-in session also reads ``/db/uma/{umacd}/crireki`` for horses
-        the anonymous 調教 page skipped. ``umacd`` is the shutuba horse-name link.
-        """
-        login = self._ensure_login()
-        keibabook, kb_warning = self._load_keibabook(race_id)
-        histories: dict[str, Training] = {}
-        if login == "in" and _RACE_ID.fullmatch(race_id):
-            histories = self._load_crireki_for_race(race_id, horse_names, keibabook)
-        speed, speed_checked = self._load_speed_for_race(race_name)
-        chosen: dict[str, Training] = {}
-        for horse_name in horse_names:
-            chosen[horse_name] = _choose_training(
-                horse_name,
-                keibabook,
-                kb_warning,
-                speed,
-                speed_checked,
-                crireki=histories.get(horse_name),
-                login_state=login,
-            )
-        return chosen
-
-    def _training_from_speedkeiba(self, horse_name: str) -> Training:
-        try:
-            index_html = self.http_client.get(SPEEDKEIBA_INDEX, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch speedkeiba index: %s", e)
-            return unavailable_training(TRAINING_FETCH_FAILED)
-        articles = parse_speedkeiba_index(index_html)[:_MAX_ARTICLES]
-        if not articles:
-            return unavailable_training(TRAINING_HORSE_UNAVAILABLE)
-
-        matches: list[Training] = []
-        malformed: Training | None = None
-        fetched = False
-        for url, _title in articles:
-            try:
-                html = self.http_client.get(url, encoding=self.ENCODING)
-            except Exception as e:
-                logger.error("Failed to fetch speedkeiba article %s: %s", url, e)
-                continue
-            fetched = True
-            page = parse_speedkeiba_article(html)
-            found = page.by_name.get(name_key(horse_name))
-            if found is None:
-                continue
-            if found.warning == TRAINING_TABLE_MALFORMED:
-                malformed = found
-                continue
-            if any(row.time for row in found.workouts) or found.summary is not None:
-                matches.append(found)
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            return unavailable_training(TRAINING_AMBIGUOUS)
-        if malformed is not None:
-            return malformed
-        if not fetched:
-            return unavailable_training(TRAINING_FETCH_FAILED)
-        return unavailable_training(TRAINING_HORSE_UNAVAILABLE)
-
-    def _ensure_login(self) -> str:
-        """``anonymous`` when creds are absent, ``in`` or ``failed`` after logincheck."""
-        if self._login_state is not None:
-            return self._login_state
-        creds = self.credentials
-        if not creds.configured:
-            self._login_state = "anonymous"
-            return "anonymous"
-        try:
-            if creds.password_login:
-                form = self.http_client.get(KEIBABOOK_LOGIN, encoding=self.ENCODING)
-                token = parse_keibabook_form_token(form)
-                if not token:
-                    self._login_state = "failed"
-                    return "failed"
-                self.http_client.post(
-                    KEIBABOOK_LOGIN,
-                    data={
-                        "_token": token,
-                        "referer": "",
-                        "service": "keibabook",
-                        "login_id": creds.login_id.strip(),
-                        "pswd": creds.password,
-                    },
-                    encoding=self.ENCODING,
-                )
-            else:
-                self.http_client.update_headers({"Cookie": creds.cookie.strip()})
-            check = self.http_client.post(
-                KEIBABOOK_LOGINCHECK,
-                data={"motourl": "/"},
-                encoding=self.ENCODING,
-            )
-        except Exception as e:
-            logger.error("Keibabook login failed: %s", e)
-            self._login_state = "failed"
-            return "failed"
-        if logincheck_authenticated(check):
-            self._login_state = "in"
-            return "in"
-        logger.info("Keibabook logincheck still shows a logged-out session")
-        self._login_state = "failed"
-        return "failed"
-
-    def _resolve_umacd(
-        self, horse_name: str, birth_date: date | None, sex: str | None
-    ) -> str | None:
-        try:
-            form = self.http_client.get(KEIBABOOK_HORSE_SEARCH, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to open keibabook horse search: %s", e)
-            return None
-        token = parse_keibabook_form_token(form)
-        data = {"bamei": horse_name}
-        if token:
-            data["_token"] = token
-        try:
-            html = self.http_client.post(KEIBABOOK_HORSE_SEARCH, data=data, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to search keibabook horse %s: %s", horse_name, e)
-            return None
-        return select_umacd(parse_keibabook_horse_search(html), horse_name, birth_date, sex)
-
-    def _load_crireki_for_race(
-        self,
-        race_id: str,
-        horse_names: list[str],
-        keibabook: dict[str, Training],
-    ) -> dict[str, Training]:
-        url = KEIBABOOK_SYUTUBA.format(race_id=race_id)
-        try:
-            html = self.http_client.get(url, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch keibabook shutuba for %s: %s", race_id, e)
-            return {
-                name: unavailable_training(TRAINING_FETCH_FAILED)
-                for name in horse_names
-                if not _has_time(keibabook.get(name_key(name)))
-            }
-        mapping = parse_keibabook_syutuba(html)
-        histories: dict[str, Training] = {}
-        for horse_name in horse_names:
-            if _has_time(keibabook.get(name_key(horse_name))):
-                continue
-            umacd = mapping.get(name_key(horse_name))
-            if umacd is None:
-                continue
-            histories[horse_name] = self._fetch_crireki(umacd)
-        return histories
-
-    def _fetch_crireki(self, umacd: str) -> Training:
-        url = KEIBABOOK_CRIREKI.format(umacd=umacd)
-        try:
-            html = self.http_client.get(url, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch keibabook training history %s: %s", umacd, e)
-            return unavailable_training(TRAINING_FETCH_FAILED)
-        return parse_keibabook_crireki(html)
-
-    def _load_keibabook(self, race_id: str) -> tuple[dict[str, Training], str | None]:
-        if _RACE_ID.fullmatch(race_id) is None:
-            return {}, TRAINING_NOT_ON_KEIBABOOK
-        url = KEIBABOOK_CYOKYO.format(race_id=race_id)
-        try:
-            html = self.http_client.get(url, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch keibabook training for %s: %s", race_id, e)
-            return {}, TRAINING_FETCH_FAILED
-        page = parse_keibabook_cyokyo(html)
-        if page.page_warning:
-            return {}, page.page_warning
-        return page.by_name, None
-
-    def _load_speed_for_race(self, race_name: str) -> tuple[dict[str, Training], bool]:
-        """Return parsed horses and whether an article for this race was opened."""
-        try:
-            index_html = self.http_client.get(SPEEDKEIBA_INDEX, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch speedkeiba index: %s", e)
-            return {}, False
-        url = match_speedkeiba_article(race_name, parse_speedkeiba_index(index_html))
-        if url is None:
-            return {}, False
-        try:
-            html = self.http_client.get(url, encoding=self.ENCODING)
-        except Exception as e:
-            logger.error("Failed to fetch speedkeiba article %s: %s", url, e)
-            return {}, False
-        page = parse_speedkeiba_article(html)
-        if page.page_warning:
-            return {}, True
-        return page.by_name, True
-
-
-def _choose_training(
-    horse_name: str,
-    keibabook: dict[str, Training],
-    kb_warning: str | None,
-    speed: dict[str, Training],
-    speed_checked: bool,
-    crireki: Training | None = None,
-    login_state: str = "anonymous",
-) -> Training:
-    kb = keibabook.get(name_key(horse_name))
-    sp = speed.get(name_key(horse_name))
-    if _has_time(kb):
-        return kb  # type: ignore[return-value]
-    if _has_time(crireki):
-        return crireki  # type: ignore[return-value]
-    if _has_time(sp):
-        return sp  # type: ignore[return-value]
-    if kb is not None and kb.warning == TRAINING_TABLE_MALFORMED:
-        return kb
-    if crireki is not None and crireki.warning == TRAINING_TABLE_MALFORMED:
-        return crireki
-    if kb is not None and kb.summary is not None and kb.warning != TRAINING_TABLE_MALFORMED:
-        return kb
-    if _kept_summary(crireki):
-        return crireki  # type: ignore[return-value]
-    if sp is not None and sp.summary is not None:
-        return sp
-    if kb_warning == TRAINING_FETCH_FAILED and not speed_checked and crireki is None:
-        return unavailable_training(TRAINING_FETCH_FAILED)
-    if crireki is not None and crireki.warning == TRAINING_FETCH_FAILED:
-        return crireki
-    if login_state == "failed":
-        return unavailable_training(TRAINING_LOGIN_FAILED)
-    if crireki is not None and crireki.warning in {
-        TRAINING_HISTORY_EMPTY,
-        TRAINING_HISTORY_REQUIRES_LOGIN,
-    }:
-        return crireki
-    if kb_warning == TRAINING_TABLE_MALFORMED and not _has_time(sp):
-        return unavailable_training(TRAINING_TABLE_MALFORMED)
-    if speed_checked:
-        return unavailable_training(TRAINING_NOT_ON_EITHER)
-    if kb_warning == TRAINING_TABLE_NOT_FOUND:
-        return unavailable_training(TRAINING_TABLE_NOT_FOUND)
-    return unavailable_training(kb_warning or TRAINING_NOT_ON_KEIBABOOK)
-
-
-def _kept_summary(training: Training | None) -> bool:
-    if training is None or training.warning == TRAINING_TABLE_MALFORMED:
-        return False
-    summary = training.summary
-    if summary is None:
-        return False
-    return bool(
-        summary.comment or summary.arrow or summary.evaluation or summary.average or summary.laps
-    )
-
-
-def _has_time(training: Training | None) -> bool:
-    if training is None or training.warning == TRAINING_TABLE_MALFORMED:
-        return False
-    return any(row.time for row in training.workouts)
+        """競馬ブックと speedkeiba には取りにいかない。呼び出しは 0 リクエスト。"""
+        del race_id, race_name
+        return {name: unavailable_training(TRAINING_NOT_FETCHED) for name in horse_names}
 
 
 def _read_keibabook_table(table: Tag, race_day: date | None) -> list[tuple[str, Training]]:

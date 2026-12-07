@@ -22,7 +22,10 @@ mark is a version. The current version was checked at write time and is not
 parsed again for a denial. A boolean ``True`` from the earlier marker, and a
 file with no mark, is checked once per path and mtime. ``result.html``, the
 odds API, and ``odds/index.html`` are still judged from the body. This
-client does not change the User-Agent or send credentials.
+client does not impersonate a browser or send credentials. A real fetch
+uses the shared gate (3 seconds or more, one request at a time). An injected
+transport is an in-process stand-in and is not a remote request, so it keeps
+the caller's interval and does not touch the gate.
 """
 
 from __future__ import annotations
@@ -423,9 +426,13 @@ class CachingHTTPClient(HTTPClient):
         encoding: str | None,
     ) -> str:
         if self._transport is None:
-            if method == "post":
-                return super().post(url, data=data, headers=headers, encoding=encoding)
-            return super().get(url, params=params, headers=headers, encoding=encoding)
+            self._success_hook = self._cache_success
+            try:
+                if method == "post":
+                    return super().post(url, data=data, headers=headers, encoding=encoding)
+                return super().get(url, params=params, headers=headers, encoding=encoding)
+            finally:
+                self._success_hook = None
         self._wait_for_rate_limit()
         caller = getattr(self._transport, method)
         if method == "post":
@@ -436,6 +443,27 @@ class CachingHTTPClient(HTTPClient):
             raise TypeError("http transport did not return text")
         self._last_request_time = datetime.now().timestamp()
         return body
+
+    def _cache_success(self, spec: object, body: str) -> None:
+        """Store a page the gate accepted, including a replayed pending request."""
+        url = getattr(spec, "url", "")
+        params = getattr(spec, "params", None)
+        data = getattr(spec, "data", None)
+        method = str(getattr(spec, "method", "GET")).upper()
+        bag = data if method == "POST" else params
+        if not isinstance(url, str) or not self._may_read_cache(url, bag):
+            return
+        if not _result_replayable(url, body):
+            return
+        meta = self._metadata_for_key()
+        key = self._cache_key(
+            method,
+            url,
+            None if method == "POST" else params,
+            data if method == "POST" else None,
+            meta,
+        )
+        self._store(key, url, body)
 
     def _may_read_cache(self, url: str, params: dict | None) -> bool:
         """False for a live track page, today's race list, today's JRA page, or a disabled replay."""

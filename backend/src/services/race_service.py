@@ -58,7 +58,7 @@ from backend.scrapers.runner_status import (
     merge_non_runners,
     post_position_warning,
 )
-from backend.scrapers.training_scraper import TrainingScraper, credentials_from_env
+from backend.scrapers.training_scraper import TrainingScraper
 from backend.services.final_odds_service import FinalOddsService
 from backend.services.historical_service import HistoricalService
 from backend.services.race_trend_service import RaceTrendService
@@ -635,23 +635,18 @@ class RaceService:
 
     @property
     def training_scraper(self) -> TrainingScraper:
-        """Get or create the training client (競馬ブック and speedkeiba).
-
-        Keibabook login is attempted only when ``KEIBABOOK_LOGIN_ID`` and
-        ``KEIBABOOK_PASSWORD`` are set, or when ``KEIBABOOK_COOKIE`` is set.
-        """
+        """Training client. 競馬ブック and speedkeiba are not fetched."""
         if self._training_scraper is None:
-            self._training_scraper = TrainingScraper(credentials=credentials_from_env())
+            self._training_scraper = TrainingScraper()
         return self._training_scraper
 
     def get_horse_info(self, horse_id: str) -> Horse | None:
         """Get horse identity and near-run history.
 
         ``performances`` are past runs from the horse result page. They are not
-        the result of a race being predicted. ``training`` is this week's
-        speedkeiba article when the horse name is on it. When keibabook login
-        succeeds, ``/db/uma/{umacd}/crireki`` is used if a search row or profile
-        page links that umacd and prints the same birth date. A miss stays null.
+        the result of a race being predicted. ``training`` is not fetched:
+        競馬ブック and speedkeiba are disabled, so the warning is
+        ``training not fetched``.
         A NAR race id is not a horse id and is not fetched.
 
         Args:
@@ -691,11 +686,7 @@ class RaceService:
         only from those near runs (at most five).         ``track_bias`` copies the
         card's venue, surface, distance, and going. Inside/outside and pace
         bias are copied only when accessD or JRA baba prints those labels.
-        ``training`` is the keibabook workout table for this
-        race when that horse is on the page. A logged-in session also reads
-        each missing horse's crireki, using the umacd on the shutuba name link.
-        Otherwise the speedkeiba article whose title is this race.
-        Clocks that are not on those pages stay null.
+        ``training`` is not fetched from 競馬ブック or speedkeiba.
 
         Args:
             race_id: Race ID

@@ -672,10 +672,21 @@ Windows は `backend\.venv\Scripts\python.exe -m pytest -m "not integration"`。
 - **requests / httpx** - HTTP クライアント
 - **lxml** - 高速 HTML パーサー
 
+## 取得の安全策
+
+リモートへの取得は共有ゲートを通る。状態ファイルは `$HRP_STATE_DIR`（既定は `~/.local/state/horse_racing_prediction/gate.json`）。ファイルロックで、プロセスが分かれていても 1 本ずつになる。
+
+- User-Agent は `horse_racing_prediction/<version> (+https://github.com/akikanholder/horse_racing_prediction)`。ブラウザのふりはしない。
+- 間隔は 3 秒以上（ジッター 0〜1 秒）。JRA 公式は 1 日 1,500 件、1 時間 800 件。netkeiba は調教ページ（`/race/oikiri.html`）だけ、1 日 80 件。全体で 1 日 1,600 件。
+- 競馬ブック、speedkeiba、調教以外の netkeiba はリクエストしない。
+- JRA 公式（`jra.go.jp` / `jra.jp`）の 403・429・captcha・チャレンジは、5 分、10 分、20 分、40 分、60 分で最大 5 回、同じリクエストを開き直す。既定では待たず、次に試せる時刻を残して戻る。待つのは `--wait-cooldown`。上限は `--cooldown-max-wait`（分）。429 の `Retry-After` の方が長ければそちらを使う。6 時間を超える場合はその時刻まで取らない。5 回とも拒否なら `stopped`。
+- netkeiba など JRA 以外は、拒否の 1 回目で `stopped`。401 は再試行しない。
+- 再開は `python -m backend.cli host-state resume <host> --confirm` だけ。`host-state` で状態、`host-state history` で記録を見る。`host` は `jra`、`netkeiba`、`egress-check`。
+
 ## 注意事項
 
 - スクレイピングはサイトの利用規約に従って行ってください
-- リクエスト間隔を適切に設定し、サーバーに負荷をかけないようにしてください
+- リクエスト間隔は上の共有ゲートに従い、サーバーに負荷をかけないでください
 - 取得したデータの商用利用には注意が必要です
 
 ## ライセンス

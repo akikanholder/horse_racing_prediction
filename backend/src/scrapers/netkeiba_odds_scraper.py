@@ -83,6 +83,7 @@ from backend.scrapers.runner_status import (
     read_range_cell,
     records_from_json,
 )
+from backend.utils.host_policy import tool_user_agent
 from backend.utils.http_client import HTTPClient
 
 logger = logging.getLogger(__name__)
@@ -122,11 +123,7 @@ class NetkeibaOddsScraper(BaseScraper):
     ENCODING = ODDS_ENCODING
     ODDS_PATH = "/api/api_get_jra_odds.html"
     BROWSER_HEADERS = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/140.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": tool_user_agent(),
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
         "X-Requested-With": "XMLHttpRequest",
@@ -140,7 +137,7 @@ class NetkeibaOddsScraper(BaseScraper):
         backoff_seconds: float = _ODDS_BACKOFF_SECONDS,
         sleeper: Callable[[float], None] | None = None,
     ):
-        """Use a Session that already carries browser-like odds headers.
+        """Use a Session that already carries the tool User-Agent and odds headers.
 
         Transient failures (undecided HTTP 400, 5xx, timeout, connection
         error) are retried ``max_attempts`` times with exponential backoff.

@@ -143,7 +143,9 @@ def test_ped_page_fills_sire_dam_and_damsire_without_the_decoy():
     assert "誤読父" not in str(dumped)
     ped_call = next(call for call in client.calls if "/horse/ped/" in call[0])
     assert ped_call[0] == f"https://db.netkeiba.com/horse/ped/{HORSE_ID}/"
-    assert "Chrome/140" in ped_call[1]["User-Agent"]
+    from backend.utils.host_policy import tool_user_agent
+
+    assert ped_call[1]["User-Agent"] == tool_user_agent()
     assert ped_call[1]["Referer"] == f"https://db.netkeiba.com/horse/{HORSE_ID}/"
     style = horse.running_style
     assert style is not None

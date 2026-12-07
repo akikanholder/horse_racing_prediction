@@ -2,8 +2,9 @@
 
 Order is plain HTTP, then JSON embedded in that page or a same-site JSON URL
 the page itself calls, then an optional headless render. HTTP 401/403 and a
-login wall stop the chain. This module does not change the User-Agent, solve a
-captcha, or send credentials. Callers that need a logged-in page pass their own
+login wall stop the chain. Headless uses the tool User-Agent. This module
+does not impersonate a browser, solve a captcha, or send credentials.
+Callers that need a logged-in page pass their own
 session, built from environment credentials, on the HTTP client.
 """
 
@@ -18,6 +19,16 @@ from typing import Literal
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
+
+from backend.utils.host_policy import (
+    CapExceeded,
+    GateStateError,
+    HostCooldown,
+    HostStopped,
+    PolicyViolation,
+    ResponseRefused,
+    host_for_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +76,9 @@ class AccessBlocked(Exception):
         message: str,
         *,
         reason: BlockedReason | None = None,
+        retry_after: float | None = None,
+        host: str | None = None,
+        next_attempt_at: float | None = None,
     ):
         super().__init__(message)
         if reason is None:
@@ -74,6 +88,9 @@ class AccessBlocked(Exception):
                 reason = "http_403"
         self.reason = reason
         self.status = status if isinstance(status, int) else None
+        self.retry_after = retry_after
+        self.host = host
+        self.next_attempt_at = next_attempt_at
         self.response = _StatusResponse(self.status) if self.status is not None else None
 
 
@@ -402,10 +419,58 @@ def await_page_ready(page: object, url: str) -> None:
         logger.info("%s for %s: %s", note, url, exc)
 
 
+_GATE_ERRORS = (
+    HostCooldown,
+    HostStopped,
+    PolicyViolation,
+    CapExceeded,
+    GateStateError,
+)
+
+
+def _host_of(url: str) -> str | None:
+    try:
+        return host_for_url(url)
+    except PolicyViolation as exc:
+        return exc.host
+
+
+def _access_blocked(url: str, refused: ResponseRefused) -> AccessBlocked:
+    """Map a gate refusal onto the exception the fetch chain already catches."""
+    reason = refused.reason if refused.reason in {
+        "captcha",
+        "challenge",
+        "login",
+        "http_403",
+        "http_429",
+    } else None
+    status = refused.status if refused.reason not in {"captcha", "challenge"} else None
+    if reason == "captcha":
+        message = PAGE_CAPTCHA
+    elif reason == "challenge":
+        message = PAGE_CHALLENGE
+    elif reason == "http_429":
+        message = "returned 429"
+    elif status == 401 or reason == "login":
+        message = PAGE_LOGIN
+    else:
+        message = PAGE_FORBIDDEN
+    return AccessBlocked(
+        status,
+        message,
+        reason=reason,  # type: ignore[arg-type]
+        retry_after=refused.retry_after,
+        host=_host_of(url),
+    )
+
+
 def render_headless(url: str) -> str:
     """Render ``url`` in a headless browser.
 
-    Uses the browser's own user agent. A 401/403 response is not retried.
+    Uses the tool User-Agent, not a browser impersonation. A 401/403 response
+    is not opened again through a second browser. JRA refusals are recorded
+    by the shared gate, which retries the same request only when waiting was
+    requested. Other hosts stop on the first refusal.
     A race result page waits for the full finishing table. A baba page waits
     for the measurement dropdown the page itself fills. A live track page
     sends ``Cache-Control: no-cache``. When a JRA fetch already opened the
@@ -426,33 +491,66 @@ def render_headless(url: str) -> str:
     from playwright.sync_api import sync_playwright
 
     from backend.scrapers.track_freshness import fresh_track_headers
+    from backend.utils.host_policy import tool_user_agent
+    from backend.utils.shared_gate import RequestSpec, active_gate
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+    def _open() -> str:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            context = None
+            try:
+                context = browser.new_context(user_agent=tool_user_agent())
+                page = context.new_page()
+                fresh = fresh_track_headers(url)
+                if fresh:
+                    page.set_extra_http_headers(fresh)
+                response = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                status = response.status if response is not None else None
+                if status == 429:
+                    raise AccessBlocked(429, "returned 429", reason="http_429", host=_host_of(url))
+                if status in {401, 403}:
+                    raise AccessBlocked(
+                        status,
+                        PAGE_FORBIDDEN if status == 403 else PAGE_LOGIN,
+                        reason="http_403" if status == 403 else "login",
+                        host=_host_of(url),
+                    )
+                await_page_ready(page, url)
+                html = str(page.content())
+            finally:
+                if context is not None:
+                    context.close()
+                browser.close()
+        if looks_like_login_wall(html):
+            raise AccessBlocked(401, PAGE_LOGIN, reason="login", host=_host_of(url))
+        blocked = _blocked_for_page(html)
+        if blocked is not None:
+            blocked.host = _host_of(url)
+            raise blocked
+        return html
+
+    def _send(_spec: RequestSpec) -> str:
         try:
-            page = browser.new_page()
-            fresh = fresh_track_headers(url)
-            if fresh:
-                page.set_extra_http_headers(fresh)
-            response = page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-            status = response.status if response is not None else None
-            if status == 429:
-                raise AccessBlocked(429, "returned 429", reason="http_429")
-            if status in {401, 403}:
-                raise AccessBlocked(
-                    status,
-                    PAGE_FORBIDDEN if status == 403 else PAGE_LOGIN,
-                    reason="http_403" if status == 403 else "login",
-                )
-            await_page_ready(page, url)
-            html = str(page.content())
-        finally:
-            browser.close()
-    if looks_like_login_wall(html):
-        raise AccessBlocked(401, PAGE_LOGIN, reason="login")
-    blocked = _blocked_for_page(html)
-    if blocked is not None:
-        raise blocked
+            return _open()
+        except AccessBlocked as blocked:
+            from backend.utils.host_policy import ResponseRefused
+
+            raise ResponseRefused(
+                str(blocked),
+                status=blocked.status,
+                reason=blocked.reason or "http_403",
+                retry_after=blocked.retry_after,
+            ) from blocked
+
+    try:
+        from backend.utils.host_policy import host_for_url
+
+        if host_for_url(url) is None:
+            html = _open()
+        else:
+            html = active_gate().transact(RequestSpec("GET", url), _send)
+    except ResponseRefused as refused:
+        raise _access_blocked(url, refused) from refused
     return html
 
 
@@ -579,6 +677,8 @@ class PageFallback:
                 html = self._get(url, params=params, headers=headers, encoding=encoding)
             except AccessBlocked as blocked:
                 return blocked_fetch(self.site, blocked)
+            except _GATE_ERRORS:
+                raise
             except Exception as exc:
                 logger.error("Page fetch failed for %s: %s", url, exc)
                 return FallbackFetch(status="failed", warning=None)
@@ -623,6 +723,8 @@ class PageFallback:
                 body = self._get(endpoint, params=None, headers=headers, encoding=encoding)
             except AccessBlocked as blocked:
                 return blocked_fetch(self.site, blocked, pages)
+            except _GATE_ERRORS:
+                raise
             except Exception as exc:
                 logger.warning("Result endpoint %s failed: %s", endpoint, exc)
                 continue
@@ -678,15 +780,33 @@ class PageFallback:
             raise RuntimeError("http client has no get")
         try:
             body = getter(url, params=params, headers=headers, encoding=encoding)
+        except AccessBlocked:
+            raise
+        except _GATE_ERRORS:
+            # Cooldown, stop, cap, and a policy refusal are not a headless retry.
+            raise
         except Exception as exc:
+            if isinstance(exc, ResponseRefused):
+                raise _access_blocked(url, exc) from exc
             status = _status_code(exc)
             if status == 429:
                 # A rate limit stops this site. Do not retry and do not open headless.
-                raise AccessBlocked(429, "returned 429", reason="http_429") from exc
+                raise AccessBlocked(
+                    429,
+                    "returned 429",
+                    reason="http_429",
+                    retry_after=getattr(exc, "retry_after", None),
+                    host=_host_of(url),
+                ) from exc
             if status in {401, 403}:
                 message = PAGE_FORBIDDEN if status == 403 else PAGE_LOGIN
                 reason: BlockedReason = "http_403" if status == 403 else "login"
-                raise AccessBlocked(status, message, reason=reason) from exc
+                raise AccessBlocked(
+                    status,
+                    message,
+                    reason=reason,
+                    host=_host_of(url),
+                ) from exc
             raise
         if not isinstance(body, str):
             raise TypeError("http client get did not return text")
@@ -702,6 +822,8 @@ class PageFallback:
             return render(url)
         except AccessBlocked as blocked:
             return blocked
+        except _GATE_ERRORS:
+            raise
         except HeadlessUnavailableError as missing:
             return missing
         except Exception as exc:

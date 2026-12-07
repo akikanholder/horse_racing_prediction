@@ -235,7 +235,9 @@ class TestWideOddsScraper:
             }
         ]
         sent = http.calls[0]["headers"]
-        assert "Chrome/" in sent["User-Agent"]
+        from backend.utils.host_policy import tool_user_agent
+
+        assert sent["User-Agent"] == tool_user_agent()
         assert sent["Accept"].startswith("application/json")
         assert sent["X-Requested-With"] == "XMLHttpRequest"
 
