@@ -1450,7 +1450,6 @@ def cmd_collect(args: Any) -> None:
     """開催の出馬表・馬・オッズ・馬場・調教を、ローカルの JSON に出す。"""
     from backend.services.collection_service import collect_meeting
     from backend.services.track_info_service import TrackInfoService
-    from backend.utils.egress import load_proof
     from backend.utils.http_client import HTTPClient
 
     class _Live:
@@ -1481,11 +1480,13 @@ def cmd_collect(args: Any) -> None:
         race_ids=[args.race_id] if args.race_id else None,
         snapshot_path=args.snapshot,
         source=_Live(),
-        proof=load_proof(args.proof, now=now),
+        proof=None,
         fetch=HTTPClient(),
         now=now,
         as_of=args.as_of,
     )
+    if getattr(args, "proof", None):
+        report.warnings.append("egress-proof は取得を許可しません")
     text = report.model_dump_json(indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
@@ -1499,16 +1500,16 @@ def cmd_training(args: Any) -> None:
     if getattr(args, "training_command", None):
         return
     print(
-        "使い方: python -m backend.cli training fetch RACE_ID --egress-proof ID、"
-        "または training import --race-id RACE_ID --page FILE --egress-proof ID"
+        "使い方: python -m backend.cli training fetch RACE_ID、"
+        "または training import --race-id RACE_ID --page FILE。"
+        "取得の直前に、その回線で ASN を確かめる。保存した proof では送らない"
     )
     sys.exit(1)
 
 
 def cmd_training_fetch(args: Any) -> None:
-    """有効な proof があるときだけ、中間の調教を 1 回開く。"""
+    """中間の調教を 1 回開く。送る直前に、このプロセスの回線で ASN を確かめる。"""
     from backend.scrapers.netkeiba_training import fetch_oikiri
-    from backend.utils.egress import load_proof
     from backend.utils.http_client import HTTPClient
 
     now = datetime.now(TOKYO)
@@ -1517,7 +1518,7 @@ def cmd_training_fetch(args: Any) -> None:
         kai=args.kai,
         day_number=args.day,
         race_date=args.race_date,
-        proof=load_proof(args.proof, now=now),
+        proof=None,
         fetch=HTTPClient(),
         now=now,
     )
@@ -1525,9 +1526,8 @@ def cmd_training_fetch(args: Any) -> None:
 
 
 def cmd_training_import(args: Any) -> None:
-    """保存した HTML を解析する。proof が無効なら取り込まない。"""
+    """保存した HTML を解析する。ネットワークには出ない。"""
     from backend.scrapers.netkeiba_training import import_oikiri
-    from backend.utils.egress import load_proof
 
     now = datetime.now(TOKYO)
     result = import_oikiri(
@@ -1536,7 +1536,7 @@ def cmd_training_import(args: Any) -> None:
         kai=args.kai,
         day_number=args.day,
         race_date=args.race_date,
-        proof=load_proof(args.proof, now=now),
+        proof=None,
         now=now,
     )
     print_json(
@@ -1552,7 +1552,7 @@ def cmd_training_import(args: Any) -> None:
 
 
 def cmd_egress(args: Any) -> None:
-    """接続元を判定する。許可の proof に IP は残さない。"""
+    """接続元の診断。ここで作った proof では netkeiba を送らない。"""
     from backend.utils.egress import check_self, check_trace_file
     from backend.utils.http_client import HTTPClient
 
@@ -2211,14 +2211,14 @@ def main():
 
     egress_parser = subparsers.add_parser(
         "egress-check",
-        help="接続元を確かめる。出口は変えず、IP は残さない",
+        help="接続元の診断。取得は許可しない。出口は変えず、IP は残さない",
     )
     egress_mode = egress_parser.add_mutually_exclusive_group(required=True)
     egress_mode.add_argument("--self", action="store_true", help="この環境の出口を見る")
     egress_mode.add_argument(
         "--from-browser-trace",
         dest="trace_file",
-        help="ブラウザで保存した trace ファイル。調教の取得が使う経路",
+        help="保存した trace の診断だけ。取得には使えない",
     )
     egress_parser.set_defaults(func=cmd_egress)
 

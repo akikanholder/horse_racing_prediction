@@ -11,7 +11,13 @@ from backend.datalab.post_d import PostDStore
 from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
 from backend.datalab.status import DatalabStatus, datalab_status
 from backend.datalab.workouts import assemble_horse_training, workout_coverage
-from backend.models.collection import CollectedHorse, CollectedRace, CollectionReport, ItemStatus
+from backend.models.collection import (
+    CollectedHorse,
+    CollectedRace,
+    CollectionReport,
+    DataFreshness,
+    ItemStatus,
+)
 from backend.models.race import RaceCard, horse_track_bias
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, gate_reason, raise_if_gate
 from backend.scrapers.netkeiba_training import Fetch, TrainingFetch, fetch_oikiri
@@ -96,10 +102,16 @@ def collect_meeting(
             post.close()
         if reader is not None:
             reader.close()
-    if any(item.reason == "egress_not_allowed" for race in races for item in race.items):
+    if any(_egress_denied(item.reason) for race in races for item in race.items):
         warnings.append("未接続のため未取得")
     report = CollectionReport(
         datalab_status=status,
+        freshness=DataFreshness(
+            workouts_slop_as_of=status.workouts_slop_as_of,
+            workouts_wood_as_of=status.workouts_wood_as_of,
+            entries_as_of=status.entries_as_of,
+            results_as_of=status.results_as_of,
+        ),
         sources=sources,
         skip_reason=skipped,
         warnings=warnings,
@@ -349,6 +361,20 @@ def _merge_exit(current: int, new: int) -> int:
     if current == 3 or new == 3:
         return 3
     return 0
+
+
+def _egress_denied(reason: str | None) -> bool:
+    return reason in {
+        "asn_not_allowed",
+        "asn_not_in_rdap",
+        "country",
+        "egress_not_allowed",
+        "rdap_malformed",
+        "rdap_unreachable",
+        "trace_malformed",
+        "trace_unreachable",
+        "warp_egress",
+    }
 
 
 def _open(path: str | None):

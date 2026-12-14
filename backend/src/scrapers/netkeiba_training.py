@@ -19,7 +19,7 @@ from backend.datalab.ids import netkeiba_id_from_race_code, race_code_from_parts
 from backend.models.training import TrainingSplit, Workout
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, raise_if_gate
 from backend.scrapers.race_ids import parse_race_id
-from backend.utils.egress import EgressProof
+from backend.utils.egress import EgressProof, live_allows_netkeiba
 from backend.utils.host_policy import NETKEIBA_OIKIRI_ORIGIN, ResponseRefused, state_dir
 
 OIKIRI_PATH = "/race/oikiri.html"
@@ -115,15 +115,17 @@ def fetch_oikiri(
     fetch: Fetch,
     now: datetime,
 ) -> TrainingFetch:
-    """有効な proof が無いときは 1 本も送らない。拒否のあとは送らない。"""
-    if proof is None or not proof.valid(now):
-        return TrainingFetch("not_collected", "egress_not_allowed")
+    """送る直前に、この ``fetch`` の回線で ASN を確かめる。ファイルの proof は使わない。"""
+    del proof
     url = oikiri_url(race_id, kai=kai, day_number=day_number, race_date=race_date)
     if url is None:
         return TrainingFetch("parse_error", "race_id")
     cached = _read_cache(_cache_id(race_id, kai=kai, day_number=day_number, race_date=race_date))
     if cached is not None:
         return TrainingFetch("ok", None, cached, 0)
+    decision = live_allows_netkeiba(fetch, now=now)
+    if not decision.allowed:
+        return TrainingFetch("stopped", decision.reason or "egress_not_allowed")
     try:
         html = fetch.get(url)
     except ResponseRefused as exc:
@@ -154,9 +156,8 @@ def import_oikiri(
     proof: EgressProof | None,
     now: datetime,
 ) -> TrainingFetch:
-    """保存した HTML を解析する。proof が無効なら取り込まない。"""
-    if proof is None or not proof.valid(now):
-        return TrainingFetch("not_collected", "egress_not_allowed")
+    """保存した HTML を解析する。ネットワークには出ない。proof は使わない。"""
+    del proof, now
     try:
         html = page.read_text(encoding="utf-8")
     except OSError:

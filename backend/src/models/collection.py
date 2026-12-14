@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from pydantic import BaseModel, Field
 
 from backend.datalab.status import DatalabStatus
@@ -39,10 +41,23 @@ class CollectedRace(BaseModel):
     horses: list[CollectedHorse] = Field(default_factory=list)
 
 
+class DataFreshness(BaseModel):
+    """書き出した DB の最終日。コードに日付は固定しない。それより後だけを外から補う。"""
+
+    workouts_slop_as_of: date | None = Field(None, description="坂路の最終調教日。後は netkeiba")
+    workouts_wood_as_of: date | None = Field(None, description="ウッドの最終調教日。後は netkeiba")
+    entries_as_of: date | None = Field(None, description="出走（出馬表段階を含む）の最終日。後は JRA公式")
+    results_as_of: date | None = Field(None, description="確定結果（data_kubun=7）の最終日。後は JRA公式")
+
+
 class CollectionReport(BaseModel):
     """日付 × 競馬場の収集。``skip_reason`` はオッズが取れず予想を見送るレース。"""
 
     datalab_status: DatalabStatus
+    freshness: DataFreshness = Field(
+        default_factory=DataFreshness,
+        description="調教・出走・確定結果の最終日。DB は不定期に更新される",
+    )
     sources: list[str] = Field(default_factory=list)
     skip_reason: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

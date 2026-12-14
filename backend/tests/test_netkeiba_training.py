@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from backend.scrapers.netkeiba_training import (
     oikiri_url,
     parse_oikiri_html,
 )
-from backend.utils.egress import EgressProof
+from backend.utils.egress import reset_live_cache
 from backend.utils.host_policy import (
     CapExceeded,
     HostStopped,
@@ -41,29 +42,57 @@ PAGE = """<!DOCTYPE html>
 LOGIN = "<html><head><title>ログイン</title></head><body><form action='/account/login'></form></body></html>"
 
 
-def _proof() -> EgressProof:
-    return EgressProof(
-        id="proof1",
-        asn=None,
-        org=None,
-        country="JP",
-        checked_at=NOW,
-        expires_at=NOW + timedelta(minutes=10),
-        matched_by="network",
+@pytest.fixture(autouse=True)
+def _clear_live_egress():
+    reset_live_cache()
+    yield
+    reset_live_cache()
+
+
+def _trace() -> str:
+    return "warp=off\nloc=JP\ngateway=off\nip=203.0.113.55\n"
+
+
+def _rdap(asn: str) -> str:
+    return json.dumps(
+        {
+            "country": "JP",
+            "name": "OCN",
+            "arin_originas0_originautnums": asn,
+        }
     )
 
 
 class _Fetch:
-    def __init__(self, html: str = PAGE, *, error: Exception | None = None):
+    def __init__(
+        self,
+        html: str = PAGE,
+        *,
+        asn: str = "4713",
+        error: Exception | None = None,
+        check_error: Exception | None = None,
+    ):
         self.html = html
+        self.asn = asn
         self.error = error
+        self.check_error = check_error
         self.urls: list[str] = []
 
     def get(self, url: str, params=None, headers=None, encoding=None) -> str:
         self.urls.append(url)
+        if "cdn-cgi/trace" in url or "rdap.org" in url:
+            if self.check_error is not None:
+                raise self.check_error
+            if "cdn-cgi/trace" in url:
+                return _trace()
+            return _rdap(self.asn)
         if self.error is not None:
             raise self.error
         return self.html
+
+
+def _oikiri_urls(fetch: _Fetch) -> list[str]:
+    return [url for url in fetch.urls if "oikiri.html" in url]
 
 
 def test_parser_keeps_only_printed_fields_and_rejects_a_bad_page():
@@ -112,66 +141,91 @@ def test_url_is_only_the_oikiri_page_and_other_paths_are_refused():
     assert host_for_url(url) == "netkeiba"
 
 
-def test_without_proof_no_request_is_sent(tmp_path, monkeypatch):
-    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
-    fetch = _Fetch()
-    result = fetch_oikiri(
-        RACE,
-        kai=4,
-        day_number=2,
-        race_date=None,
-        proof=None,
-        fetch=fetch,
-        now=NOW,
+def _call(fetch: _Fetch, now: datetime = NOW):
+    return fetch_oikiri(
+        RACE, kai=4, day_number=2, race_date=None, proof=None, fetch=fetch, now=now
     )
-    assert result.status == "not_collected"
-    assert result.reason == "egress_not_allowed"
-    assert fetch.urls == []
 
 
-def test_refusal_stops_on_the_first_response(tmp_path, monkeypatch):
+def test_a_saved_proof_does_not_send_when_the_live_asn_is_not_ocn(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    (tmp_path / "egress-proof.json").write_text(
+        json.dumps(
+            {
+                "id": "brought-in",
+                "asn": 4713,
+                "org": "OCN",
+                "country": "JP",
+                "checked_at": NOW.isoformat(),
+                "expires_at": (NOW + timedelta(minutes=10)).isoformat(),
+                "matched_by": "asn",
+            }
+        ),
+        encoding="utf-8",
+    )
+    fetch = _Fetch(asn="9999")
+    result = _call(fetch)
+    assert result.status == "stopped"
+    assert result.reason == "asn_not_allowed"
+    assert _oikiri_urls(fetch) == []
+    saved = (tmp_path / "egress-denials.jsonl").read_text(encoding="utf-8")
+    assert "203.0.113.55" not in saved
+    assert "9999" in saved
+
+
+def test_a_check_timeout_does_not_send(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    fetch = _Fetch(check_error=TimeoutError("rdap down"))
+    result = _call(fetch)
+    assert result.status == "stopped"
+    assert result.reason == "trace_unreachable"
+    assert _oikiri_urls(fetch) == []
+
+
+def test_only_as4713_sends_and_a_later_request_rechecks_after_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    fetch = _Fetch(html="<html><p>空</p></html>")
+    first = _call(fetch)
+    assert first.status == "parse_error"
+    assert len(_oikiri_urls(fetch)) == 1
+    assert len(_oikiri_urls(fetch)) == 1
+    rdap_after_first = sum(1 for url in fetch.urls if "rdap.org" in url)
+    _call(fetch, NOW + timedelta(seconds=30))
+    assert len(_oikiri_urls(fetch)) == 2
+    assert sum(1 for url in fetch.urls if "rdap.org" in url) == rdap_after_first
+    _call(fetch, NOW + timedelta(seconds=61))
+    assert len(_oikiri_urls(fetch)) == 3
+    assert sum(1 for url in fetch.urls if "rdap.org" in url) == rdap_after_first + 1
+
+
+def test_refusal_stops_on_the_first_oikiri_response(tmp_path, monkeypatch):
     monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
     fetch = _Fetch(error=ResponseRefused("returned 403", status=403, reason="http_403"))
-    result = fetch_oikiri(
-        RACE, kai=4, day_number=2, race_date=None, proof=_proof(), fetch=fetch, now=NOW
-    )
+    result = _call(fetch)
     assert result.status == "stopped"
     assert result.requests == 1
-    assert len(fetch.urls) == 1
+    assert len(_oikiri_urls(fetch)) == 1
 
 
 def test_cached_race_is_not_fetched_again(tmp_path, monkeypatch):
     monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
     fetch = _Fetch()
-    first = fetch_oikiri(
-        RACE, kai=4, day_number=2, race_date=None, proof=_proof(), fetch=fetch, now=NOW
-    )
-    second = fetch_oikiri(
-        RACE, kai=4, day_number=2, race_date=None, proof=_proof(), fetch=fetch, now=NOW
-    )
+    first = _call(fetch)
+    second = _call(fetch)
     assert first.status == "ok"
     assert second.status == "ok"
-    assert len(fetch.urls) == 1
+    assert len(_oikiri_urls(fetch)) == 1
     assert second.by_horse["テストホース"][0].time == "52.8"
 
 
-def test_import_needs_a_proof_and_a_gate_error_propagates(tmp_path, monkeypatch):
+def test_import_parses_a_local_file_and_a_gate_error_propagates(tmp_path, monkeypatch):
     monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
     page = tmp_path / "page.html"
     page.write_text(PAGE, encoding="utf-8")
-    denied = import_oikiri(RACE, page, kai=4, day_number=2, race_date=None, proof=None, now=NOW)
-    assert denied.status == "not_collected"
-    imported = import_oikiri(
-        RACE, page, kai=4, day_number=2, race_date=None, proof=_proof(), now=NOW
-    )
+    imported = import_oikiri(RACE, page, kai=4, day_number=2, race_date=None, proof=None, now=NOW)
     assert imported.status == "ok"
     fetch = _Fetch()
-    assert (
-        fetch_oikiri(
-            RACE, kai=4, day_number=2, race_date=None, proof=_proof(), fetch=fetch, now=NOW
-        ).requests
-        == 0
-    )
+    assert _call(fetch).requests == 0
 
     class _Gate:
         def get(self, url: str, params=None, headers=None, encoding=None) -> str:
@@ -179,9 +233,7 @@ def test_import_needs_a_proof_and_a_gate_error_propagates(tmp_path, monkeypatch)
 
     monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "other"))
     with pytest.raises(HostStopped):
-        fetch_oikiri(
-            RACE, kai=4, day_number=2, race_date=None, proof=_proof(), fetch=_Gate(), now=NOW
-        )
+        fetch_oikiri(RACE, kai=4, day_number=2, race_date=None, proof=None, fetch=_Gate(), now=NOW)
 
 
 def test_daily_cap_stops_the_81st_oikiri_request(tmp_path: Path):

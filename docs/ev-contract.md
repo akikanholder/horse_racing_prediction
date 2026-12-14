@@ -1202,7 +1202,7 @@ HTTP の日付が読めないとき、範囲が逆のとき、`--by` や帯や `
 
 ## 収集 `collect`
 
-`python -m backend.cli collect --date YYYY-MM-DD --venue 中京 [--race-id ID] [--snapshot PATH] [--as-of YYYY-MM-DD] [--out FILE] [--egress-proof ID]`
+`python -m backend.cli collect --date YYYY-MM-DD --venue 中京 [--race-id ID] [--snapshot PATH] [--as-of YYYY-MM-DD] [--out FILE]`
 
 開催（日付 × 競馬場）の、その日の出走馬だけを出す。項目は出馬表、馬情報、オッズ、馬場、調教。確定結果・払戻・CSV は出さない。`--out` はローカルのファイルで、Drive には書かない。`--as-of` は馬の近走と調教を見る日。省略すると `--date`。
 
@@ -1210,7 +1210,9 @@ HTTP の日付が読めないとき、範囲が逆のとき、`--by` や帯や `
 
 項目の `status` は `ok` / `missing` / `not_collected` / `cooldown` / `cap` / `datalab_gap` / `datalab_unavailable` / `partial`。`partial` は調教のうち、DB の分は取れて穴が残るとき。`reason` の例は `jra_cooldown: host=… next_attempt_at=…`、`egress_not_allowed`、`daily_cap`。`skip_reason` はオッズが取れず予想を見送るレース。
 
-調教の取得元は、DB が最終日まで、それより後は netkeiba。接続元が許可されないときは netkeiba へ 1 本も送らず、`not_collected`、理由 `egress_not_allowed`（表示は「未接続のため未取得」）。DB が `covered` なら netkeiba は取らない。調教が失敗しても他の項目は最後まで走り、そのときの終了コードは 0。JRA の cooldown は終了コード 3。JRA の停止・上限・ポリシー違反は 1。
+出力の `freshness` と `datalab_status` に、坂路・ウッド・出走・確定結果（`data_kubun=7`）の最終日を分ける。DB は不定期に更新されるので、日付は書き出したスナップショットから読む。調教は最終日より後だけ netkeiba。出走と確定結果の最終日より後は JRA公式。
+
+netkeiba へ送る直前に、その HTTP セッションで公開 IP と RDAP を見て、ASN が許可リスト（既定 4713）でなければ送らない。判定できないときも送らない。結果はプロセスのメモリに 60 秒だけ残し、ファイルの proof や `--from-browser-trace` では送らない。表示は「未接続のため未取得」。DB が `covered` なら netkeiba は取らない。調教が失敗しても他の項目は最後まで走り、そのときの終了コードは 0。JRA の cooldown は終了コード 3。JRA の停止・上限・ポリシー違反は 1。
 
 調教の `source` は `datalab` / `datalab+netkeiba` / `netkeiba`。`coverage` に `datalab_through` と穴の日付、`netkeiba`（`not_needed` / `ok` / `not_collected` / `stopped` / `cap`）がある。日付つきの時計が 2 本以上なら `data_sufficiency` は `sufficient` のまま。穴が残るときは warning `datalab_gap: workouts after YYYY-MM-DD are not in the snapshot` を残す。DB の調教にコメント・脚色・併せ馬は無い。評価ルールはこのコマンドでは変えない。
 

@@ -18,8 +18,12 @@ class DatalabStatus(BaseModel):
     status: str = Field(..., description="ok / unavailable / schema_mismatch / unreadable")
     reason: str | None = Field(None, description="unavailable のとき not_found")
     db_as_of: date | None = Field(None, description="確定結果の最終日。results_as_of と同じ")
-    results_as_of: date | None = Field(None, description="確定結果がある最終日")
-    entries_as_of: date | None = Field(None, description="出馬表段階を含む、表の最終日")
+    results_as_of: date | None = Field(
+        None, description="確定結果（data_kubun=7）の最終日。書き出した DB から読む"
+    )
+    entries_as_of: date | None = Field(
+        None, description="出走（出馬表段階を含む）の最終日。書き出した DB から読む"
+    )
     snapshot_created_at: datetime | None = Field(
         None, description="スナップショットの作成時刻（JST）"
     )
@@ -43,8 +47,12 @@ class DatalabStatus(BaseModel):
     etl_current_dataspec: str | None = None
     etl_started_at: str | None = None
     etl_message: str | None = None
-    workouts_slop_as_of: date | None = Field(None, description="坂路の最終調教日。v1 は null")
-    workouts_wood_as_of: date | None = Field(None, description="ウッドの最終調教日。v1 は null")
+    workouts_slop_as_of: date | None = Field(
+        None, description="坂路の最終調教日。書き出した DB から読む。v1 は null"
+    )
+    workouts_wood_as_of: date | None = Field(
+        None, description="ウッドの最終調教日。書き出した DB から読む。v1 は null"
+    )
     workouts_through: date | None = Field(
         None, description="坂路とウッドの早い方。片方が無ければ null"
     )

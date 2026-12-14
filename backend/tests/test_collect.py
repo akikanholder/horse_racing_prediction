@@ -67,11 +67,22 @@ class _Jra:
 
 
 class _Fetch:
-    def __init__(self) -> None:
+    """既定は出口を判定できない。``asn`` を渡したときだけ調教 URL まで進む。"""
+
+    def __init__(self, asn: str | None = None) -> None:
+        self.asn = asn
         self.urls: list[str] = []
 
     def get(self, url: str, params=None, headers=None, encoding=None) -> str:
         self.urls.append(url)
+        if self.asn is None:
+            return "<html><p>空</p></html>"
+        if "cdn-cgi/trace" in url:
+            return "warp=off\nloc=JP\ngateway=off\nip=203.0.113.55\n"
+        if "rdap.org" in url:
+            return (
+                '{"country":"JP","name":"OCN","arin_originas0_originautnums":"' + self.asn + '"}'
+            )
         return "<html><p>空</p></html>"
 
 
@@ -108,14 +119,19 @@ def test_egress_block_keeps_the_other_items_and_exits_zero(tmp_path, monkeypatch
         now=NOW,
     )
     assert code == 0
-    assert fetch.urls == []
+    assert all("oikiri.html" not in url for url in fetch.urls)
     assert _item(report, "entries").status == "ok"
     assert _item(report, "horses").status == "ok"
     assert _item(report, "odds").status == "ok"
     assert _item(report, "track").status == "ok"
     workouts = _item(report, "workouts")
     assert workouts.status == "partial"
-    assert workouts.reason == "egress_not_allowed"
+    assert workouts.reason == "trace_malformed"
+    assert all("oikiri.html" not in url for url in fetch.urls)
+    assert report.freshness.workouts_slop_as_of == datetime(2026, 11, 20).date()
+    assert report.freshness.workouts_wood_as_of == datetime(2026, 11, 25).date()
+    assert report.freshness.results_as_of == datetime(2026, 11, 30).date()
+    assert report.freshness.entries_as_of == datetime(2026, 12, 6).date()
     assert [horse.horse_id for horse in report.races[0].horses] == [H_MANY, H_ABSENT]
     assert report.datalab_status.status == "ok"
     assert report.datalab_status.workouts_through == datetime(2026, 11, 20).date()
@@ -128,7 +144,7 @@ def test_jra_cooldown_sets_exit_3_and_still_calls_netkeiba(tmp_path, monkeypatch
     monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
     snap = tmp_path / "v2.sqlite"
     build_snapshot_v2(snap)
-    fetch = _Fetch()
+    fetch = _Fetch(asn="4713")
     report, code = collect_meeting(
         ON,
         "中京",
@@ -145,8 +161,7 @@ def test_jra_cooldown_sets_exit_3_and_still_calls_netkeiba(tmp_path, monkeypatch
     assert _item(report, "entries").reason is not None
     assert _item(report, "entries").reason.startswith("jra_cooldown:")
     assert _item(report, "odds").status == "cooldown"
-    assert fetch.urls
-    assert "oikiri.html" in fetch.urls[0]
+    assert any("oikiri.html" in url for url in fetch.urls)
     assert "202607040211" in report.skip_reason
 
 
@@ -171,7 +186,7 @@ def test_missing_snapshot_still_finishes(tmp_path, monkeypatch):
     assert _item(report, "entries").status == "ok"
     assert MEETING_CALENDAR_UNAVAILABLE in report.warnings
     assert report.datalab_status.gap_dates is None
-    assert fetch.urls == []
+    assert all("oikiri.html" not in url for url in fetch.urls)
 
 
 def test_v1_snapshot_has_no_gap_dates(tmp_path, monkeypatch):
@@ -218,4 +233,4 @@ def test_horse_repo_gate_is_not_swallowed(tmp_path, monkeypatch):
     assert code == 3
     assert _item(report, "horses").status == "cooldown"
     assert _item(report, "odds").status == "ok"
-    assert _item(report, "workouts").status in {"partial", "not_collected", "ok"}
+    assert _item(report, "workouts").status in {"partial", "not_collected", "ok", "missing"}

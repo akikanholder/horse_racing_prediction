@@ -21,8 +21,12 @@ from backend.utils.host_policy import state_dir
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 RDAP_URL = "https://rdap.org/ip/"
 PROOF_TTL = timedelta(minutes=10)
+LIVE_TTL = timedelta(seconds=60)
 _ALLOW_PATH = Path(__file__).with_name("egress_allow.json")
 _PROOF_NAME = "egress-proof.json"
+_DENIAL_NAME = "egress-denials.jsonl"
+# プロセス内だけ。ファイルの proof は取得を許可しない。
+_LIVE: dict[int, tuple[datetime, Decision]] = {}
 _ASN_FIELDS = ("arin_originas0_originautnums", "originAutnum", "asn")
 logger = logging.getLogger(__name__)
 
@@ -168,8 +172,65 @@ def judge(trace_text: str, rdap_text: str | None, *, allow: AllowList | None = N
     return Decision(False, "asn_not_allowed", asn=asn, org=org, country=loc)
 
 
+def reset_live_cache() -> None:
+    """テスト用。プロセス内の判定キャッシュを捨てる。"""
+    _LIVE.clear()
+
+
+def live_allows_netkeiba(fetch: Fetch, *, now: datetime) -> Decision:
+    """netkeiba を送る直前の判定。同じ ``fetch``（同じセッション）で出口を見る。
+
+    ファイルの proof は見ない。結果はプロセスのメモリに ``LIVE_TTL`` だけ残す。
+    ASN が許可リスト（P22。既定は 4713）に無ければ許可しない。判定できないときも許可しない。
+    """
+    key = id(fetch)
+    cached = _LIVE.get(key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
+    decision = _probe_live(fetch)
+    if decision.allowed and decision.matched_by != "asn":
+        decision = Decision(False, "asn_not_in_rdap", org=decision.org, country=decision.country)
+    if decision.allowed and decision.asn not in egress_asns():
+        decision = Decision(False, "asn_not_allowed", asn=decision.asn, org=decision.org, country=decision.country)
+    _LIVE[key] = (now + LIVE_TTL, decision)
+    if not decision.allowed:
+        record_egress_denial(decision, now)
+    return decision
+
+
+def record_egress_denial(decision: Decision, now: datetime) -> None:
+    """止めた理由を残す。IP は書かない。"""
+    path = state_dir() / _DENIAL_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "asn": decision.asn,
+        "at": now.isoformat(),
+        "reason": decision.reason,
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    logger.info("egress denied reason=%s", decision.reason)
+
+
+def _probe_live(fetch: Fetch) -> Decision:
+    try:
+        text = fetch.get(TRACE_URL)
+    except Exception as exc:
+        raise_if_gate(exc)
+        logger.info("egress trace was not fetched")
+        return Decision(False, "trace_unreachable")
+    trace = parse_trace(text)
+    ip = trace.get("ip")
+    rdap_text = None
+    if ip and trace.get("warp") == "off" and trace.get("loc"):
+        rdap_text = _fetch_rdap(fetch, ip)
+        if rdap_text is None:
+            return Decision(False, "rdap_unreachable")
+    return judge(text, rdap_text)
+
+
 def check_trace_file(path: Path, fetch: Fetch, *, now: datetime) -> EgressProof | None:
-    """保存した trace を読む。許可なら proof を書く。RDAP は共有ゲート経由の fetch。"""
+    """保存した trace の診断。ここで書いた proof は netkeiba の取得を許可しない。"""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -189,7 +250,7 @@ def check_self(fetch: Fetch, *, now: datetime) -> EgressProof | None:
 
 
 def load_proof(proof_id: str | None = None, *, now: datetime | None = None) -> EgressProof | None:
-    """有効な proof。期限切れと ID 不一致は None。"""
+    """診断用。この戻り値で netkeiba を送ってはいけない。"""
     path = state_dir() / _PROOF_NAME
     if not path.is_file():
         return None

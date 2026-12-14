@@ -451,7 +451,24 @@ class HorseRepository:
         """出馬表の 1 頭を ``HorseBasicInfo`` にする入口。``assemble_race`` と ``collect`` が使う。"""
         ketto = normalize_registration(entry.horse_id) or (entry.horse_id or "")
         built = self._build([ketto], before=before, entries={ketto: entry})
-        piece = built[ketto]
+        return self._basic_from_piece(
+            entry,
+            built[ketto],
+            bias=bias,
+            training=training,
+            fetched_at=fetched_at,
+        )
+
+    def _basic_from_piece(
+        self,
+        entry: RaceEntry,
+        piece: dict[str, object],
+        *,
+        bias: TrackBias,
+        training: Training | None,
+        fetched_at: datetime | None,
+    ) -> HorseBasicInfo:
+        ketto = normalize_registration(entry.horse_id) or (entry.horse_id or "")
         name, sex = _horse_identity(piece["horse"], entry, ketto)
         return HorseBasicInfo(
             horse_id=ketto,
@@ -482,20 +499,30 @@ class HorseRepository:
         training_by_name: dict[str, Training],
         bias: TrackBias,
     ) -> list[HorseBasicInfo]:
-        """出馬表の馬を ``assemble_basic`` で 1 頭ずつ読む。"""
-        horses: list[HorseBasicInfo] = []
+        """出馬表の馬を 1 回の読み取りで組む。中身は ``assemble_basic`` と同じ。"""
+        pairs: list[tuple[str, RaceEntry]] = []
         for entry in entries:
-            if not entry.horse_id or normalize_registration(entry.horse_id) is None:
+            if not entry.horse_id:
                 continue
-            horses.append(
-                self.assemble_basic(
-                    entry,
-                    before=race.race_date,
-                    bias=bias,
-                    training=training_by_name.get(entry.horse_name),
-                )
+            ketto = normalize_registration(entry.horse_id)
+            if ketto is None:
+                continue
+            pairs.append((ketto, entry))
+        built = self._build(
+            [ketto for ketto, _entry in pairs],
+            before=race.race_date,
+            entries=dict(pairs),
+        )
+        return [
+            self._basic_from_piece(
+                entry,
+                built[ketto],
+                bias=bias,
+                training=training_by_name.get(entry.horse_name),
+                fetched_at=None,
             )
-        return horses
+            for ketto, entry in pairs
+        ]
 
     def _build(
         self,
