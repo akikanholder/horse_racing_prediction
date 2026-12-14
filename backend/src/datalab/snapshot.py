@@ -207,7 +207,7 @@ class DatalabReader:
         return grouped
 
     def runs(self, kettos: list[str], *, before: date) -> dict[str, list[dict[str, object]]]:
-        """``before`` より前で、確定日以前。``data_kubun`` が確定以外の行は除く。最大 20 走。"""
+        """``before`` より前で、確定日以前。確定の ``data_kubun`` の行だけ。最大 20 走。"""
         rows = self._fetch(
             "runs",
             RUN_COLUMNS,
@@ -218,7 +218,7 @@ class DatalabReader:
         grouped: dict[str, list[dict[str, object]]] = {ketto: [] for ketto in kettos}
         for row in rows:
             kubun = row.get("data_kubun")
-            if kubun is not None and str(kubun).strip() and not is_confirmed_data_kubun(kubun):
+            if not is_confirmed_data_kubun(kubun):
                 continue
             ketto = str(row["ketto_toroku_bango"])
             bucket = grouped.setdefault(ketto, [])

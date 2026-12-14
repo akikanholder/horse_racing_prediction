@@ -629,6 +629,58 @@ def record_worker(path: str, horse_id: str, number: int) -> None:
         store.close()
 
 
+def settled_bundle(
+    horse_ids: list[str], *, tag: str, race_date: date = ENTRY_DAY
+) -> SettledRaceResult:
+    """同じレースの完全な結果。``tag`` は着差に残り、どちらの書き込みが残ったかを見る。"""
+    finishers = []
+    for index, horse_id in enumerate(horse_ids, start=1):
+        finishers.append(
+            SettledFinisher(
+                rank=index,
+                status="finished",
+                horse_number=index,
+                horse_name=f"{tag}{index}",
+                horse_id=horse_id,
+                weight=58.0,
+                jockey_name="騎手",
+                finish_time="1:50.0",
+                margin=tag,
+                last_3f=36.5,
+                popularity=index,
+                odds=2.5,
+                passing_order="1-1-1-1",
+                horse_weight=480,
+                horse_weight_diff=2,
+            )
+        )
+    return SettledRaceResult(
+        race_id="202612060711",
+        race_name="テストカップ",
+        race_date=race_date,
+        venue="中京",
+        distance=1800,
+        track_type="ダート",
+        track_condition="良",
+        weather="晴",
+        entry_count=len(finishers),
+        results=finishers,
+        fetched_at=datetime(2026, 12, 6, 16, 0, tzinfo=TOKYO),
+        complete=True,
+        result_phase="confirmed",
+        source="jra_html",
+    )
+
+
+def record_bundle_worker(path: str, horse_ids: list[str], tag: str) -> None:
+    """別プロセスから、同じ馬を含む完全な結果を記録する。"""
+    store = PostDStore(path)
+    try:
+        store.record_settled(settled_bundle(horse_ids, tag=tag), None)
+    finally:
+        store.close()
+
+
 def settled_result(
     horse_id: str | None,
     *,

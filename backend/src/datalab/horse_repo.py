@@ -448,6 +448,7 @@ class HorseRepository:
         training: Training | None,
         fetched_at: datetime | None = None,
     ) -> HorseBasicInfo:
+        """出馬表の 1 頭を ``HorseBasicInfo`` にする入口。``assemble_race`` と ``collect`` が使う。"""
         ketto = normalize_registration(entry.horse_id) or (entry.horse_id or "")
         built = self._build([ketto], before=before, entries={ketto: entry})
         piece = built[ketto]
@@ -481,45 +482,17 @@ class HorseRepository:
         training_by_name: dict[str, Training],
         bias: TrackBias,
     ) -> list[HorseBasicInfo]:
-        """出馬表の馬をまとめて読む。スナップショットは開き直さない。"""
-        pairs: list[tuple[str, RaceEntry]] = []
-        for entry in entries:
-            if not entry.horse_id:
-                continue
-            ketto = normalize_registration(entry.horse_id)
-            if ketto is None:
-                continue
-            pairs.append((ketto, entry))
-        built = self._build(
-            [ketto for ketto, _entry in pairs],
-            before=race.race_date,
-            entries=dict(pairs),
-        )
+        """出馬表の馬を ``assemble_basic`` で 1 頭ずつ読む。"""
         horses: list[HorseBasicInfo] = []
-        for ketto, entry in pairs:
-            piece = built[ketto]
-            name, sex = _horse_identity(piece["horse"], entry, ketto)
+        for entry in entries:
+            if not entry.horse_id or normalize_registration(entry.horse_id) is None:
+                continue
             horses.append(
-                HorseBasicInfo(
-                    horse_id=ketto,
-                    horse_name=name,
-                    sex=sex,
-                    age=entry.age or 0,
-                    sire_name=entry.sire_name or _text((piece["horse"] or {}).get("sire_name")),
-                    dam_name=entry.dam_name or _text((piece["horse"] or {}).get("dam_name")),
-                    trainer_name=entry.trainer_name
-                    or _text((piece["horse"] or {}).get("trainer_name")),
-                    training_center=_text((piece["horse"] or {}).get("tozai")),
-                    recent_performances=piece["perfs"],
-                    fetched_at=entry.fetched_at,
-                    warning=piece["warning"],
-                    pedigree=piece["pedigree"],
-                    track_bias=bias,
+                self.assemble_basic(
+                    entry,
+                    before=race.race_date,
+                    bias=bias,
                     training=training_by_name.get(entry.horse_name),
-                    runs_source=piece["runs_source"],
-                    data_as_of=self.reader.db_as_of,
-                    stats=piece["stats"],
-                    gap_codes=piece["gaps"],
                 )
             )
         return horses

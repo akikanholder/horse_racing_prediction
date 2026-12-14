@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 from datetime import date, datetime
 
 import pytest
@@ -12,7 +13,7 @@ from backend.datalab.horse_repo import HorseRepository
 from backend.datalab.post_d import PostDStore
 from backend.datalab.snapshot import open_snapshot
 from backend.datalab.status import datalab_status
-from backend.models.race import CardPastStart, Race, RaceCard, RaceEntry
+from backend.models.race import CardPastStart, Race, RaceCard, RaceEntry, horse_track_bias
 from backend.models.training import unavailable_training
 from backend.services.race_service import HORSE_PAGE_UNSUPPORTED, RUNS_BEYOND_CARD, RaceService
 from backend.utils.date_utils import TOKYO
@@ -283,6 +284,69 @@ def test_cli_horse_and_datalab_status(tmp_path, monkeypatch, capsys):
     printed = capsys.readouterr().out
     assert '"unavailable"' in printed
     assert '"not_found"' in printed
+
+
+def test_reader_closes_when_post_d_path_is_a_directory(tmp_path, monkeypatch):
+    snap = tmp_path / "snap.sqlite"
+    build_snapshot(snap)
+    post_dir = tmp_path / "post-dir"
+    post_dir.mkdir()
+    opened: list[object] = []
+    real_open = open_snapshot
+
+    def _capture(path):
+        reader = real_open(path)
+        opened.append(reader)
+        return reader
+
+    monkeypatch.setattr("backend.datalab.snapshot.open_snapshot", _capture)
+    service = RaceService(snapshot_path=str(snap), post_d_path=str(post_dir))
+    with pytest.raises(sqlite3.OperationalError):
+        service.get_horse_info(H_MANY)
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].horses([H_MANY])  # type: ignore[attr-defined]
+
+    opened.clear()
+    service._training_scraper = _QuietTraining()  # type: ignore[assignment]
+    service._race_card = lambda race_id: RaceCard(  # type: ignore[method-assign]
+        race=_race(date(2026, 12, 7)),
+        entries=[_entry(H_MANY)],
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        service.get_horses_for_race("202612070701")
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].horses([H_MANY])  # type: ignore[attr-defined]
+
+
+def test_assemble_basic_matches_assemble_race(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
+    snap = tmp_path / "snap.sqlite"
+    build_snapshot(snap)
+    reader = open_snapshot(snap)
+    post = PostDStore(tmp_path / "post.sqlite")
+    try:
+        repo = HorseRepository(reader, post)
+        race = _race(date(2026, 12, 7))
+        entries = [
+            _entry(H_MANY, _start(date(2026, 12, 6), "中京", "馬柱後")),
+            _entry(H_ABSENT, name="未登録"),
+        ]
+        bias = horse_track_bias()
+        training = unavailable_training("not under test")
+        by_name = {entry.horse_name: training for entry in entries}
+        together = repo.assemble_race(race, entries, training_by_name=by_name, bias=bias)
+        alone = [
+            repo.assemble_basic(
+                entry, before=race.race_date, bias=bias, training=by_name[entry.horse_name]
+            )
+            for entry in entries
+        ]
+        assert [horse.model_dump() for horse in together] == [horse.model_dump() for horse in alone]
+    finally:
+        reader.close()
+        post.close()
 
 
 def test_assemble_reraises_a_gate_exception(tmp_path, monkeypatch):

@@ -130,7 +130,10 @@ def parse_body_weight_diff(sign: object, amount: object) -> int | None:
 
 
 def parse_place(raw: object) -> int | None:
-    """着順・枠・馬番。空と全 0 は未設定。"""
+    """着順・枠・馬番。空と全 0 は未設定。
+
+    PR-6（DB の確定結果の変換）と PR-7 の書き出しが使う。
+    """
     text = _digits(raw)
     if text is None or set(text) == {"0"}:
         return None

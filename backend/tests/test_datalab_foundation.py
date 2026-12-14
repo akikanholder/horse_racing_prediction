@@ -27,6 +27,7 @@ from backend.datalab.convert import (
     parse_body_weight,
     parse_body_weight_diff,
     parse_last_3f,
+    parse_place,
     parse_time,
     parse_time_sa,
     parse_weight_carried,
@@ -190,6 +191,12 @@ def test_numeric_parsers_and_fullwidth_text():
     assert passing_order("03", "", "00", "02") == "3-2"
     assert passing_order("3", "x") is None
     assert passing_order("", None, "00") is None
+    assert parse_place("01") == 1
+    assert parse_place("12") == 12
+    assert parse_place("00") is None
+    assert parse_place("") is None
+    assert parse_place(None) is None
+    assert parse_place("  ") is None
 
 
 def test_confirmed_kubun_and_active_horses():
