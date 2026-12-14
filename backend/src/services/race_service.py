@@ -580,15 +580,17 @@ class RaceService:
             self._datalab_reason = exc.reason
             logger.warning("%s (datalab_unavailable: %s)", HORSE_PAGE_UNSUPPORTED, exc.reason)
             return None
-        post = PostDStore(self.post_d_path)
+        post = None
         try:
+            post = PostDStore(self.post_d_path)
             repo = HorseRepository(reader, post)
             return repo.assemble_horse(horse_id, before=before or tokyo_now().date())
         except GATE_EXCEPTIONS:
             raise
         finally:
             reader.close()
-            post.close()
+            if post is not None:
+                post.close()
 
     def get_horses_for_race(self, race_id: str) -> list[HorseBasicInfo]:
         """Get entrants with near-run history, pedigree, and running style.
@@ -611,8 +613,9 @@ class RaceService:
         from backend.datalab.horse_repo import HorseRepository
         from backend.datalab.post_d import PostDStore
 
-        post = PostDStore(self.post_d_path)
+        post = None
         try:
+            post = PostDStore(self.post_d_path)
             try:
                 race_card = self._race_card(race_id)
             except GATE_EXCEPTIONS:
@@ -642,7 +645,8 @@ class RaceService:
             )
         finally:
             reader.close()
-            post.close()
+            if post is not None:
+                post.close()
 
     def _open_datalab_reader(self):
         """スナップショットを開く。読めなければ ``None`` で、PR-2 の馬柱だけに戻す。"""

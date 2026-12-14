@@ -23,10 +23,13 @@ from tests.datalab_fixtures import (
     CHUKYO_11,
     CONFIRMED_DAY,
     ENTRY_DAY,
+    H_FEW,
     H_MANY,
     build_jvdata,
     build_snapshot,
+    record_bundle_worker,
     record_worker,
+    settled_bundle,
     settled_result,
 )
 
@@ -143,6 +146,33 @@ def test_snapshot_reader_filters_kubun_and_stays_read_only(tmp_path: Path, monke
         reader.close()
     assert sorted(item.name for item in tmp_path.iterdir()) == folder_before
 
+    conn = sqlite3.connect(path)
+    try:
+        blanks = (
+            ("2026112905050801", "2026-11-29", "NULL区分", None),
+            ("2026112805050801", "2026-11-28", "空区分", ""),
+            ("2026112705050801", "2026-11-27", "空白区分", "   "),
+        )
+        conn.executemany(
+            "INSERT INTO runs (ketto_toroku_bango, race_code, race_date, race_name, data_kubun) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(H_MANY, code, raced, name, kubun) for code, raced, name, kubun in blanks],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    reader = open_snapshot(path)
+    try:
+        blank_runs = reader.runs([H_MANY], before=date(2026, 12, 7))[H_MANY]
+        blank_names = {row["race_name"] for row in blank_runs}
+        assert len(blank_runs) == 20
+        assert "NEW" in blank_names
+        assert "NULL区分" not in blank_names
+        assert "空区分" not in blank_names
+        assert "空白区分" not in blank_names
+    finally:
+        reader.close()
+
     monkeypatch.setenv("HRP_DATALAB_SNAPSHOT", str(path))
     monkeypatch.delenv("HRP_STATE_DIR", raising=False)
     assert resolve_snapshot_path(None) == path
@@ -214,6 +244,23 @@ def test_post_d_is_idempotent_and_skips_unsettled_rows(tmp_path: Path):
     assert count is not None and count[0] == 1
 
 
+def test_rewrite_drops_horses_missing_from_the_new_result(tmp_path: Path):
+    path = tmp_path / "post.sqlite"
+    store = PostDStore(path)
+    try:
+        assert store.record_settled(settled_bundle([H_MANY, H_FEW], tag="FIRST"), None).recorded
+        assert store.record_settled(settled_bundle([H_MANY], tag="SECOND"), None).recorded
+        kept = store.runs_for(H_MANY, after=CONFIRMED_DAY, before=None)
+        dropped = store.runs_for(H_FEW, after=CONFIRMED_DAY, before=None)
+        assert len(kept) == 1
+        assert kept[0]["margin"] == "SECOND"
+        assert dropped == []
+        count = store._conn.execute("SELECT COUNT(*) FROM settled_runs").fetchone()
+        assert count is not None and count[0] == 1
+    finally:
+        store.close()
+
+
 def test_two_processes_record_one_race(tmp_path: Path):
     import multiprocessing
 
@@ -231,9 +278,50 @@ def test_two_processes_record_one_race(tmp_path: Path):
     store = PostDStore(path)
     try:
         assert store.has_race("202612060711") is True
-        left = store.runs_for("1000000001", after=CONFIRMED_DAY, before=None)
-        right = store.runs_for("1000000002", after=CONFIRMED_DAY, before=None)
-        assert len(left) == 1
-        assert len(right) == 1
+        rows = store._conn.execute(
+            "SELECT ketto_toroku_bango FROM settled_runs ORDER BY ketto_toroku_bango"
+        ).fetchall()
     finally:
         store.close()
+    ids = [row[0] for row in rows]
+    assert len(ids) == len(set(ids)) == 1
+    assert set(ids) in ({"1000000001"}, {"1000000002"})
+
+
+def test_two_processes_writing_the_same_horse_keep_one_complete_result(tmp_path: Path):
+    import multiprocessing
+
+    path = tmp_path / "shared.sqlite"
+    PostDStore(path).close()
+    shared = "1000000099"
+    context = multiprocessing.get_context("spawn")
+    first = context.Process(
+        target=record_bundle_worker,
+        args=(str(path), [shared, H_MANY], "LEFT"),
+    )
+    second = context.Process(
+        target=record_bundle_worker,
+        args=(str(path), [shared, H_FEW], "RIGHT"),
+    )
+    first.start()
+    second.start()
+    first.join(30)
+    second.join(30)
+    assert first.exitcode == 0
+    assert second.exitcode == 0
+    store = PostDStore(path)
+    try:
+        rows = store._conn.execute(
+            "SELECT ketto_toroku_bango, margin FROM settled_runs ORDER BY ketto_toroku_bango"
+        ).fetchall()
+    finally:
+        store.close()
+    assert rows
+    margins = {row[1] for row in rows}
+    ids = [row[0] for row in rows]
+    assert len(ids) == len(set(ids))
+    assert margins in ({"LEFT"}, {"RIGHT"})
+    if "LEFT" in margins:
+        assert set(ids) == {shared, H_MANY}
+    else:
+        assert set(ids) == {shared, H_FEW}

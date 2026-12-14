@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -58,6 +59,7 @@ def build_jvdata(
             "VALUES ('RACE', '00000000000000', '2026-12-07 02:27:43', '10')"
         )
         conn.execute("INSERT INTO kaisaibi (kaisaibi) VALUES ('20261130')")
+        _insert_workout_sources(conn)
         conn.commit()
     finally:
         conn.close()
@@ -340,7 +342,7 @@ def _insert_master(conn: sqlite3.Connection) -> None:
 def meta_values(**overrides: str) -> dict[str, str]:
     """v1 の必須メタ。``db_as_of`` は確定日。"""
     meta = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": "1",
         "db_as_of": CONFIRMED_DAY.isoformat(),
         "results_as_of": CONFIRMED_DAY.isoformat(),
         "entries_as_of": ENTRY_DAY.isoformat(),
@@ -376,6 +378,249 @@ def build_snapshot(path: Path, **meta_overrides: str) -> None:
             "VALUES ('0000000001', 'sire', '芝', '重', 1, 0, 0, 2, 3, 3, ?, 'datalab_se_ra')",
             (CONFIRMED_DAY.isoformat(),),
         )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_workout_sources(conn: sqlite3.Connection) -> None:
+    """スキーマ文書のサンプル時計。実 DB は開かない。"""
+    hanro = {str(row[1]) for row in conn.execute("PRAGMA table_info(hanro_chokyo)")}
+    hanro_needed = {
+        "tracen_kubun",
+        "chokyo_nengappi",
+        "chokyo_jikoku",
+        "ketto_toroku_bango",
+        "data_kubun",
+        "time_gokei_4furlong",
+        "lap_time_4furlong",
+        "time_gokei_3furlong",
+        "lap_time_3furlong",
+        "time_gokei_2furlong",
+        "lap_time_2furlong",
+        "lap_time_1furlong",
+    }
+    if hanro_needed <= hanro:
+        conn.execute(
+            "INSERT INTO hanro_chokyo ("
+            "tracen_kubun, chokyo_nengappi, chokyo_jikoku, ketto_toroku_bango, data_kubun, "
+            "time_gokei_4furlong, lap_time_4furlong, time_gokei_3furlong, lap_time_3furlong, "
+            "time_gokei_2furlong, lap_time_2furlong, lap_time_1furlong"
+            ") VALUES ('0', '20261120', '0830', ?, '1', '0000', '000', '0494', '158', '0336', '170', '166')",
+            (H_MANY,),
+        )
+    wood = {str(row[1]) for row in conn.execute("PRAGMA table_info(woodchip_chokyo)")}
+    wood_needed = {
+        "tracen_kubun",
+        "chokyo_nengappi",
+        "chokyo_jikoku",
+        "ketto_toroku_bango",
+        "data_kubun",
+        "course",
+        "babamawari",
+        "time_gokei_4furlong",
+        "laptime_4furlong",
+        "time_gokei_3furlong",
+        "laptime_3furlong",
+        "time_gokei_2furlong",
+        "laptime_2furlong",
+        "laptime_1furlong",
+    }
+    if wood_needed <= wood:
+        conn.execute(
+            "INSERT INTO woodchip_chokyo ("
+            "tracen_kubun, chokyo_nengappi, chokyo_jikoku, ketto_toroku_bango, data_kubun, "
+            "course, babamawari, time_gokei_4furlong, laptime_4furlong, time_gokei_3furlong, "
+            "laptime_3furlong, time_gokei_2furlong, laptime_2furlong, laptime_1furlong"
+            ") VALUES ('0', '20261121', '0900', ?, '1', '3', '0', "
+            "'0663', '183', '0480', '162', '0318', '158', '160')",
+            (H_MANY,),
+        )
+
+
+_SLOP_STATE = {
+    "fromtime": "20261206172141",
+    "last_updated": "2026-12-06 17:31:48",
+    "record_count": "11570086",
+}
+_WOOD_STATE = {
+    "fromtime": "20261206172141",
+    "last_updated": "2026-12-06 17:33:44",
+    "record_count": "811927",
+}
+
+
+def _put_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def _insert_named(conn: sqlite3.Connection, table: str, row: dict[str, object]) -> None:
+    columns = list(row)
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        [row[column] for column in columns],
+    )
+
+
+def build_snapshot_v2(
+    path: Path,
+    *,
+    slop_as_of: str = "2026-11-20",
+    wood_as_of: str = "2026-11-25",
+) -> None:
+    """v2。坂路・ウッド・両方・どちらも無い馬、as_of より後、削除、時計なし、開催日。"""
+    build_snapshot(path)
+    conn = sqlite3.connect(path)
+    try:
+        _put_meta(conn, "schema_version", SCHEMA_VERSION)
+        _put_meta(conn, "workouts_slop_as_of", slop_as_of)
+        _put_meta(conn, "workouts_wood_as_of", wood_as_of)
+        _put_meta(conn, "workouts_window_days", "120")
+        _put_meta(conn, "workouts_slop_rows", "3")
+        _put_meta(conn, "workouts_wood_rows", "3")
+        _put_meta(conn, "source_slop_state", json.dumps(_SLOP_STATE, ensure_ascii=False))
+        _put_meta(conn, "source_wood_state", json.dumps(_WOOD_STATE, ensure_ascii=False))
+        _put_meta(conn, "meeting_days_as_of", "2026-12-27")
+        sample = {
+            "total_4f": None,
+            "lap_4f": None,
+            "total_3f": 49.4,
+            "lap_3f": 15.8,
+            "total_2f": 33.6,
+            "lap_2f": 17.0,
+            "lap_1f": 16.6,
+            "data_kubun": "1",
+            "tracen": "美浦",
+        }
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-20",
+                "workout_time": "08:30",
+                **sample,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-18",
+                "workout_time": "07:00",
+                **sample,
+                "total_3f": 50.0,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_FEW,
+                "workout_date": "2026-11-10",
+                "workout_time": "06:40",
+                **sample,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-22",
+                "workout_time": "08:00",
+                **sample,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-19",
+                "workout_time": "08:00",
+                **sample,
+                "data_kubun": "0",
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-17",
+                "workout_time": "08:00",
+                "tracen": "美浦",
+                "total_4f": None,
+                "lap_4f": None,
+                "total_3f": None,
+                "lap_3f": None,
+                "total_2f": None,
+                "lap_2f": None,
+                "lap_1f": None,
+                "data_kubun": "1",
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_slop",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-12-01",
+                "workout_time": "08:00",
+                **sample,
+            },
+        )
+        wood = {
+            "tracen": "美浦",
+            "course": "Dコース",
+            "direction": "右",
+            "total_4f": 66.3,
+            "lap_4f": 18.3,
+            "total_3f": 48.0,
+            "lap_3f": 16.2,
+            "total_2f": 31.8,
+            "lap_2f": 15.8,
+            "lap_1f": 16.0,
+            "data_kubun": "1",
+        }
+        _insert_named(
+            conn,
+            "workouts_wood",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-21",
+                "workout_time": "09:00",
+                **wood,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_wood",
+            {
+                "ketto_toroku_bango": H_MANY,
+                "workout_date": "2026-11-20",
+                "workout_time": "09:10",
+                **wood,
+            },
+        )
+        _insert_named(
+            conn,
+            "workouts_wood",
+            {
+                "ketto_toroku_bango": H_DEBUT,
+                "workout_date": "2026-11-12",
+                "workout_time": "09:20",
+                **wood,
+            },
+        )
+        for day in ("2026-11-30", "2026-12-06", "2026-12-07", "2026-12-27"):
+            conn.execute("INSERT INTO meeting_days (kaisaibi) VALUES (?)", (day,))
         conn.commit()
     finally:
         conn.close()
@@ -625,6 +870,58 @@ def record_worker(path: str, horse_id: str, number: int) -> None:
     store = PostDStore(path)
     try:
         store.record_settled(settled_result(horse_id, number=number), None)
+    finally:
+        store.close()
+
+
+def settled_bundle(
+    horse_ids: list[str], *, tag: str, race_date: date = ENTRY_DAY
+) -> SettledRaceResult:
+    """同じレースの完全な結果。``tag`` は着差に残り、どちらの書き込みが残ったかを見る。"""
+    finishers = []
+    for index, horse_id in enumerate(horse_ids, start=1):
+        finishers.append(
+            SettledFinisher(
+                rank=index,
+                status="finished",
+                horse_number=index,
+                horse_name=f"{tag}{index}",
+                horse_id=horse_id,
+                weight=58.0,
+                jockey_name="騎手",
+                finish_time="1:50.0",
+                margin=tag,
+                last_3f=36.5,
+                popularity=index,
+                odds=2.5,
+                passing_order="1-1-1-1",
+                horse_weight=480,
+                horse_weight_diff=2,
+            )
+        )
+    return SettledRaceResult(
+        race_id="202612060711",
+        race_name="テストカップ",
+        race_date=race_date,
+        venue="中京",
+        distance=1800,
+        track_type="ダート",
+        track_condition="良",
+        weather="晴",
+        entry_count=len(finishers),
+        results=finishers,
+        fetched_at=datetime(2026, 12, 6, 16, 0, tzinfo=TOKYO),
+        complete=True,
+        result_phase="confirmed",
+        source="jra_html",
+    )
+
+
+def record_bundle_worker(path: str, horse_ids: list[str], tag: str) -> None:
+    """別プロセスから、同じ馬を含む完全な結果を記録する。"""
+    store = PostDStore(path)
+    try:
+        store.record_settled(settled_bundle(horse_ids, tag=tag), None)
     finally:
         store.close()
 

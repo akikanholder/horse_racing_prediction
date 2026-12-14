@@ -1,4 +1,4 @@
-"""調教はまだ取らない。競馬ブックと speedkeiba のパーサは撤去した。"""
+"""このスクレイパは調教を取りにいかない。取得は collect と training コマンド。"""
 
 from backend.models.training import TRAINING_NOT_FETCHED
 from backend.scrapers.training_scraper import TrainingScraper

@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from backend.datalab.codes import is_confirmed_data_kubun
+from backend.datalab.codes import is_confirmed_data_kubun, is_valid_workout_kubun
 from backend.datalab.snapshot_schema import (
+    ACCEPTED_SCHEMA_VERSIONS,
     ANCESTOR_COLUMNS,
     HORSE_COLUMNS,
     META_ALLOW_EMPTY,
     REQUIRED_META,
     REQUIRED_TABLES,
     RUN_COLUMNS,
-    SCHEMA_VERSION,
+    SLOP_COLUMNS,
     STAT_COLUMNS,
+    V2_META_ALLOW_EMPTY,
+    V2_REQUIRED_META,
+    V2_TABLES,
+    WOOD_COLUMNS,
 )
 from backend.utils.host_policy import state_dir
 
@@ -54,8 +61,12 @@ _INTS = frozenset(
         "starts",
     }
 )
-_FLOATS = frozenset({"weight_carried", "last_3f", "last_4f", "win_odds"})
-_DATES = frozenset({"race_date", "birth_date", "as_of"})
+_SLOP_CLOCKS = tuple(column for column in SLOP_COLUMNS if column.startswith(("total_", "lap_")))
+_WOOD_CLOCKS = tuple(column for column in WOOD_COLUMNS if column.startswith(("total_", "lap_")))
+_FLOATS = frozenset(
+    {"weight_carried", "last_3f", "last_4f", "win_odds", *_SLOP_CLOCKS, *_WOOD_CLOCKS}
+)
+_DATES = frozenset({"race_date", "birth_date", "as_of", "workout_date"})
 
 
 class DatalabUnavailable(Exception):
@@ -85,6 +96,23 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _meta_date(meta: dict[str, str], key: str) -> date | None:
+    text = meta.get(key, "").strip()
+    if not text:
+        return None
+    return _parse_meta_date(text)
+
+
+@dataclass(frozen=True)
+class WorkoutRead:
+    """調教の読み取り。v1 は ``available`` が False で、理由は ``snapshot_v1_no_workouts``。"""
+
+    available: bool
+    reason: str | None
+    slop: dict[str, list[dict[str, object]]]
+    wood: dict[str, list[dict[str, object]]]
+
+
 def _parse_meta_date(value: str) -> date | None:
     try:
         return date.fromisoformat(value)
@@ -92,21 +120,36 @@ def _parse_meta_date(value: str) -> date | None:
         return None
 
 
+def _require_table(conn: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> None:
+    have = _columns(conn, table)
+    if not have or any(column not in have for column in columns):
+        raise DatalabUnavailable("schema_mismatch", table)
+
+
 def _load_meta(conn: sqlite3.Connection) -> dict[str, str]:
-    for table, columns in REQUIRED_TABLES.items():
-        have = _columns(conn, table)
-        if not have or any(column not in have for column in columns):
-            raise DatalabUnavailable("schema_mismatch", table)
+    _require_table(conn, "meta", ("key", "value"))
     meta: dict[str, str] = {}
     for row in conn.execute("SELECT key, value FROM meta"):
         meta[str(row[0])] = "" if row[1] is None else str(row[1])
-    for key in REQUIRED_META:
+    version = meta.get("schema_version", "")
+    if version not in ACCEPTED_SCHEMA_VERSIONS:
+        raise DatalabUnavailable("schema_mismatch", "schema_version")
+    tables = dict(REQUIRED_TABLES)
+    required = REQUIRED_META
+    allow_empty = set(META_ALLOW_EMPTY)
+    if version == "2":
+        tables.update(V2_TABLES)
+        required = (*REQUIRED_META, *V2_REQUIRED_META)
+        allow_empty.update(V2_META_ALLOW_EMPTY)
+    for table, columns in tables.items():
+        if table == "meta":
+            continue
+        _require_table(conn, table, columns)
+    for key in required:
         if key not in meta:
             raise DatalabUnavailable("schema_mismatch", f"missing {key}")
-        if key not in META_ALLOW_EMPTY and not meta[key].strip():
+        if key not in allow_empty and not meta[key].strip():
             raise DatalabUnavailable("schema_mismatch", f"empty {key}")
-    if meta["schema_version"] != SCHEMA_VERSION:
-        raise DatalabUnavailable("schema_mismatch", "schema_version")
     if meta["db_as_of"] != meta["results_as_of"]:
         raise DatalabUnavailable("schema_mismatch", "db_as_of")
     for key in ("db_as_of", "results_as_of", "entries_as_of"):
@@ -116,7 +159,33 @@ def _load_meta(conn: sqlite3.Connection) -> dict[str, str]:
         datetime.fromisoformat(meta["created_at_jst"])
     except ValueError as exc:
         raise DatalabUnavailable("schema_mismatch", "created_at_jst") from exc
+    if version == "2":
+        _check_v2_meta(meta)
     return meta
+
+
+def _check_v2_meta(meta: dict[str, str]) -> None:
+    for key in ("workouts_slop_as_of", "workouts_wood_as_of"):
+        if meta[key].strip() and _parse_meta_date(meta[key]) is None:
+            raise DatalabUnavailable("schema_mismatch", key)
+    if _parse_meta_date(meta["meeting_days_as_of"]) is None:
+        raise DatalabUnavailable("schema_mismatch", "meeting_days_as_of")
+    for key in ("workouts_window_days", "workouts_slop_rows", "workouts_wood_rows"):
+        try:
+            if int(meta[key]) < 0:
+                raise ValueError(key)
+        except ValueError as exc:
+            raise DatalabUnavailable("schema_mismatch", key) from exc
+    for key in ("source_slop_state", "source_wood_state"):
+        try:
+            parsed = json.loads(meta[key])
+        except json.JSONDecodeError as exc:
+            raise DatalabUnavailable("schema_mismatch", key) from exc
+        if not isinstance(parsed, dict):
+            raise DatalabUnavailable("schema_mismatch", key)
+        for field in ("fromtime", "last_updated", "record_count"):
+            if not isinstance(parsed.get(field), str):
+                raise DatalabUnavailable("schema_mismatch", key)
 
 
 def _coerce(column: str, value: object) -> object:
@@ -145,11 +214,17 @@ class DatalabReader:
         self._conn = conn
         self.meta = meta
         self.path = path
+        self.schema_version = meta["schema_version"]
         self.db_as_of = date.fromisoformat(meta["db_as_of"])
         self.results_as_of = date.fromisoformat(meta["results_as_of"])
         self.entries_as_of = date.fromisoformat(meta["entries_as_of"])
         self.created_at = datetime.fromisoformat(meta["created_at_jst"])
-        self._have = {table: _columns(conn, table) for table in REQUIRED_TABLES}
+        self.workouts_slop_as_of = _meta_date(meta, "workouts_slop_as_of")
+        self.workouts_wood_as_of = _meta_date(meta, "workouts_wood_as_of")
+        tables = dict(REQUIRED_TABLES)
+        if self.schema_version == "2":
+            tables.update(V2_TABLES)
+        self._have = {table: _columns(conn, table) for table in tables}
 
     def close(self) -> None:
         self._conn.close()
@@ -207,7 +282,7 @@ class DatalabReader:
         return grouped
 
     def runs(self, kettos: list[str], *, before: date) -> dict[str, list[dict[str, object]]]:
-        """``before`` より前で、確定日以前。``data_kubun`` が確定以外の行は除く。最大 20 走。"""
+        """``before`` より前で、確定日以前。確定の ``data_kubun`` の行だけ。最大 20 走。"""
         rows = self._fetch(
             "runs",
             RUN_COLUMNS,
@@ -218,13 +293,96 @@ class DatalabReader:
         grouped: dict[str, list[dict[str, object]]] = {ketto: [] for ketto in kettos}
         for row in rows:
             kubun = row.get("data_kubun")
-            if kubun is not None and str(kubun).strip() and not is_confirmed_data_kubun(kubun):
+            if not is_confirmed_data_kubun(kubun):
                 continue
             ketto = str(row["ketto_toroku_bango"])
             bucket = grouped.setdefault(ketto, [])
             if len(bucket) >= _MAX_RUNS:
                 continue
             bucket.append(row)
+        return grouped
+
+    def workouts_as_of(self) -> tuple[date | None, date | None]:
+        """坂路とウッドの最終日。v1、または空の表は ``None``。"""
+        if self.schema_version != "2":
+            return None, None
+        return self.workouts_slop_as_of, self.workouts_wood_as_of
+
+    def workouts(
+        self,
+        kettos: list[str],
+        *,
+        before: date,
+        window_days: int,
+    ) -> WorkoutRead:
+        """対象日より前、窓の中、各表の as_of 以前。新しい順。先の日は混ぜない。"""
+        empty = {ketto: [] for ketto in kettos}
+        if self.schema_version != "2":
+            return WorkoutRead(
+                False, "snapshot_v1_no_workouts", empty, {ketto: [] for ketto in kettos}
+            )
+        start = before - timedelta(days=window_days)
+        slop = self._workouts(
+            "workouts_slop",
+            SLOP_COLUMNS,
+            _SLOP_CLOCKS,
+            kettos,
+            before,
+            start,
+            self.workouts_slop_as_of,
+        )
+        wood = self._workouts(
+            "workouts_wood",
+            WOOD_COLUMNS,
+            _WOOD_CLOCKS,
+            kettos,
+            before,
+            start,
+            self.workouts_wood_as_of,
+        )
+        return WorkoutRead(True, None, slop, wood)
+
+    def meeting_days(self) -> list[date] | None:
+        """開催日。v1 は ``None``（曜日から推測しない）。"""
+        if self.schema_version != "2" or "meeting_days" not in self._have:
+            return None
+        rows = self._conn.execute("SELECT kaisaibi FROM meeting_days ORDER BY kaisaibi").fetchall()
+        days: list[date] = []
+        for row in rows:
+            if row[0] is None:
+                continue
+            parsed = _parse_meta_date(str(row[0]))
+            if parsed is not None:
+                days.append(parsed)
+        return days
+
+    def _workouts(
+        self,
+        table: str,
+        columns: tuple[str, ...],
+        clocks: tuple[str, ...],
+        kettos: list[str],
+        before: date,
+        start: date,
+        as_of: date | None,
+    ) -> dict[str, list[dict[str, object]]]:
+        grouped: dict[str, list[dict[str, object]]] = {ketto: [] for ketto in kettos}
+        if as_of is None or not kettos:
+            return grouped
+        rows = self._fetch(
+            table,
+            columns,
+            kettos,
+            "AND workout_date < ? AND workout_date >= ? AND workout_date <= ? "
+            "ORDER BY workout_date DESC, workout_time DESC",
+            (before.isoformat(), start.isoformat(), as_of.isoformat()),
+        )
+        for row in rows:
+            if not is_valid_workout_kubun(row.get("data_kubun")):
+                continue
+            if all(row.get(column) is None for column in clocks):
+                continue
+            grouped.setdefault(str(row["ketto_toroku_bango"]), []).append(row)
         return grouped
 
 

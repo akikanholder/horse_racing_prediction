@@ -253,9 +253,16 @@ class PostDStore:
             settled.entry_count,
             fetched,
         )
+        ketto_index = columns.index("ketto_toroku_bango")
+        kept = [str(row[ketto_index]) for row in rows]
+        marks = ", ".join("?" for _ in kept)
+        delete_sql = (
+            f"DELETE FROM settled_runs WHERE race_key = ? AND ketto_toroku_bango NOT IN ({marks})"
+        )
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._conn.executemany(sql, rows)
+            self._conn.execute(delete_sql, (key, *kept))
             self._conn.execute(race_sql, race_values)
             self._conn.commit()
         except Exception:

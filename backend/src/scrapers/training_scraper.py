@@ -1,7 +1,7 @@
-"""Training is not collected in this release.
+"""このクラスは調教を取りにいかない。
 
-The frame stays so callers can attach ``unavailable_training``. Keibabook and
-speedkeiba parsers are gone. The netkeiba workout page is added later.
+競馬ブックと speedkeiba は使わない。netkeiba は ``training`` と ``collect`` が、
+接続元の proof があるときだけ開く。
 """
 
 from __future__ import annotations

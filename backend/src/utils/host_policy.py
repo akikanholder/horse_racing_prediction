@@ -26,6 +26,7 @@ JRA_DAILY_WARN_AT = 1200  # 80% of the 1,500 daily cap
 
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 _NETKEIBA_TRAINING_PATHS = frozenset({"/race/oikiri.html"})
+NETKEIBA_OIKIRI_ORIGIN = "https://race.netkeiba.com"
 _EGRESS_TRACE_HOSTS = frozenset({"cloudflare.com", "www.cloudflare.com"})
 _EGRESS_TRACE_PATH = "/cdn-cgi/trace"
 _RDAP_HOSTS = frozenset(

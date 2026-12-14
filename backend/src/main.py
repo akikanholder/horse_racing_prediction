@@ -585,7 +585,7 @@ async def get_race_horses(race_id: str):
     ``track_bias`` は出馬表にある競馬場・芝/ダート・距離・馬場状態を写す。
     内外とペースは accessD か JRA 馬場情報にラベルがあるときだけ。無いときは null と warning。
     ``training`` は競馬ブックと speedkeiba からは取らない。warning は
-    ``training not fetched: keibabook and speedkeiba are disabled``。
+    ``training not fetched: use collect; netkeiba needs an egress proof``。
 
     Args:
         race_id: レースID
@@ -661,7 +661,7 @@ async def get_horse(horse_id: str):
     ``track_bias`` は馬単体には開催日が無いので条件もバイアスも null。
     warning は day-of track bias unavailable without a race card。
     ``training`` は競馬ブックと speedkeiba からは取らない。warning は
-    ``training not fetched: keibabook and speedkeiba are disabled``。
+    ``training not fetched: use collect; netkeiba needs an egress proof``。
 
     Args:
         horse_id: 馬ID
