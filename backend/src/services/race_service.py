@@ -67,20 +67,35 @@ _ModelT = TypeVar("_ModelT")
 class RaceService:
     """Service for aggregating race data from multiple sources."""
 
-    def __init__(self, fetch_mode: str = "html"):
+    def __init__(
+        self,
+        fetch_mode: str = "html",
+        *,
+        snapshot_path: str | None = None,
+        post_d_path: str | None = None,
+    ):
         """Initialize race service.
 
         ``fetch_mode`` is ``html`` (the HTTP path), ``headless``, or ``auto``.
         It applies to JRA official pages.
+        ``snapshot_path`` が空のときは探索順（引数、環境変数、state_dir）でスナップショットを探す。
         """
         if fetch_mode not in {"html", "headless", "auto"}:
             fetch_mode = "html"
         self.fetch_mode = fetch_mode
+        self.snapshot_path = snapshot_path
+        self.post_d_path = post_d_path
+        self._datalab_reason = "not_found"
         self._jra_scraper: JRAScraper | None = None
         self._results: object | None = None
         self._odds_scraper: JRAOddsScraper | None = None
         self._training_scraper: TrainingScraper | None = None
         self._day_of_bias: DayOfBiasClient | None = None
+
+    @property
+    def datalab_unavailable_reason(self) -> str:
+        """最後にスナップショットを開けなかった理由。``not_found`` / ``schema_mismatch`` / ``unreadable``。"""
+        return self._datalab_reason
 
     @property
     def jra_scraper(self) -> JRAScraper:
@@ -289,9 +304,10 @@ class RaceService:
                 clock=clock,
                 now=now,
             )
-        return self._annotate_race_id(
+        settled = self._annotate_race_id(
             settled, race_id, expect_date=expect_date, expect_venue=expect_venue
         )
+        return self._record_settled(settled)
 
     def _annotate_race_id(
         self,
@@ -540,23 +556,46 @@ class RaceService:
             self._training_scraper = TrainingScraper()
         return self._training_scraper
 
-    def get_horse_info(self, horse_id: str) -> Horse | None:
-        """Horse pages are not fetched until the JRA horse page is added.
+    def get_horse_info(
+        self,
+        horse_id: str,
+        *,
+        before: date | None = None,
+        snapshot_path: str | None = None,
+    ) -> Horse | None:
+        """スナップショットが読めるときは DB 由来の馬情報を返す。
 
-        Returns None. The warning is ``horse page is not supported until the
-        JRA horse page is added``. This does not open a socket.
+        読めないときは ``None``。警告は ``horse page is not supported until the
+        JRA horse page is added`` に ``datalab_unavailable`` の理由を足す。ソケットは開かない。
         """
-        del horse_id
-        logger.warning(HORSE_PAGE_UNSUPPORTED)
-        return None
+        from backend.datalab.horse_repo import HorseRepository
+        from backend.datalab.post_d import PostDStore
+        from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
+        from backend.utils.date_utils import tokyo_now
+
+        path = snapshot_path if snapshot_path is not None else self.snapshot_path
+        try:
+            reader = open_snapshot(path)
+        except DatalabUnavailable as exc:
+            self._datalab_reason = exc.reason
+            logger.warning("%s (datalab_unavailable: %s)", HORSE_PAGE_UNSUPPORTED, exc.reason)
+            return None
+        post = PostDStore(self.post_d_path)
+        try:
+            repo = HorseRepository(reader, post)
+            return repo.assemble_horse(horse_id, before=before or tokyo_now().date())
+        except GATE_EXCEPTIONS:
+            raise
+        finally:
+            reader.close()
+            post.close()
 
     def get_horses_for_race(self, race_id: str) -> list[HorseBasicInfo]:
         """Get entrants with near-run history, pedigree, and running style.
 
-        Built from the JRA shutuba only: frame, number, name, sex, age, weight,
-        jockey, trainer, owner, body weight, sire, dam, damsire, and the four
-        past starts already on the card. Runs 5-20 stay null with a warning.
-        ``horse_id`` is the 10-digit registration number on the name link.
+        スナップショットが読めるときは、確定日以前の走、それより後の蓄積、出馬表の馬柱を
+        合わせて最大 20 走にする。読めないときは出馬表の馬柱 4 走だけ（``RUNS_BEYOND_CARD``）。
+        ``horse_id`` は出馬表の 10 桁登録番号。
 
         Args:
             race_id: Race ID
@@ -566,6 +605,82 @@ class RaceService:
         """
         if _nar_request(race_id, None):
             return []
+        reader = self._open_datalab_reader()
+        if reader is None:
+            return self._horses_from_card(race_id)
+        from backend.datalab.horse_repo import HorseRepository
+        from backend.datalab.post_d import PostDStore
+
+        post = PostDStore(self.post_d_path)
+        try:
+            try:
+                race_card = self._race_card(race_id)
+            except GATE_EXCEPTIONS:
+                raise
+            except Exception as e:
+                raise_if_gate(e)
+                logger.error("Failed to get horses for race %s: %s", race_id, e)
+                return []
+            if race_card is None or not race_card.entries:
+                return []
+            bias = race_card.race.track_bias or horse_track_bias()
+            names = [entry.horse_name for entry in race_card.entries if entry.horse_name]
+            training_by_name = {name: unavailable_training(TRAINING_FETCH_FAILED) for name in names}
+            try:
+                training_by_name = self.training_scraper.training_for_race(
+                    race_id, race_card.race.race_name, names
+                )
+            except Exception as e:
+                raise_if_gate(e)
+                logger.error("Failed to get training for race %s: %s", race_id, e)
+            repo = HorseRepository(reader, post)
+            return repo.assemble_race(
+                race_card.race,
+                race_card.entries,
+                training_by_name=training_by_name,
+                bias=bias,
+            )
+        finally:
+            reader.close()
+            post.close()
+
+    def _open_datalab_reader(self):
+        """スナップショットを開く。読めなければ ``None`` で、PR-2 の馬柱だけに戻す。"""
+        from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
+
+        try:
+            return open_snapshot(self.snapshot_path)
+        except DatalabUnavailable as exc:
+            self._datalab_reason = exc.reason
+            return None
+
+    def _record_settled(self, settled: SettledRaceResult) -> SettledRaceResult:
+        """確定結果を蓄積する。記録の失敗は warning にして、取得結果は返す。"""
+        if settled.result_phase != "confirmed" or not settled.complete:
+            return settled
+        from backend.datalab.post_d import PostDStore
+
+        try:
+            store = PostDStore(self.post_d_path)
+            try:
+                outcome = store.record_settled(settled, None)
+            finally:
+                store.close()
+        except GATE_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            raise_if_gate(exc)
+            logger.warning("post_d record failed: %s", exc)
+            note = f"post_d record failed: {exc}"
+            return settled.model_copy(update={"warning": join_warnings(settled.warning, note)})
+        if outcome.reason:
+            return settled.model_copy(
+                update={"warning": join_warnings(settled.warning, outcome.reason)}
+            )
+        return settled
+
+    def _horses_from_card(self, race_id: str) -> list[HorseBasicInfo]:
+        """スナップショットが無いときの出馬表だけ。PR-2 と同じ warning。"""
         horses: list[HorseBasicInfo] = []
         try:
             race_card = self._race_card(race_id)
@@ -573,7 +688,7 @@ class RaceService:
             raise
         except Exception as e:
             raise_if_gate(e)
-            logger.error(f"Failed to get horses for race {race_id}: {e}")
+            logger.error("Failed to get horses for race %s: %s", race_id, e)
             return horses
         if race_card is None or not race_card.entries:
             return horses

@@ -341,10 +341,90 @@ def cmd_race_card(args):
         _exit_if_blocked(race_card)
 
 
+def _iso_date(value: str) -> date:
+    """YYYY-MM-DD。"""
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("date must be YYYY-MM-DD") from exc
+
+
 def cmd_horse(args):
-    """Horse pages are not available until the JRA horse page is added."""
-    del args
-    print("horse page is not supported until the JRA horse page is added")
+    """スナップショットがあれば馬情報を出す。無ければ理由コード付きで終わる。"""
+    from backend.services.race_service import HORSE_PAGE_UNSUPPORTED
+
+    as_of = getattr(args, "as_of", None)
+    snapshot = getattr(args, "snapshot", None)
+    service = RaceService(snapshot_path=snapshot)
+    horse = service.get_horse_info(args.horse_id, before=as_of, snapshot_path=snapshot)
+    if horse is None:
+        reason = service.datalab_unavailable_reason
+        print(f"{HORSE_PAGE_UNSUPPORTED} (datalab_unavailable: {reason})")
+        return
+    if args.json:
+        print_json(horse)
+        return
+    _print_horse_summary(horse)
+
+
+def cmd_datalab(args):
+    """サブコマンドが無いときは使い方を出して終わる。"""
+    if getattr(args, "datalab_command", None):
+        return
+    print(
+        "使い方: python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]"
+    )
+    sys.exit(1)
+
+
+def cmd_datalab_status(args):
+    """スナップショットと蓄積の状態。実 DB は開かない。"""
+    from backend.datalab.status import datalab_status
+
+    status = datalab_status(getattr(args, "snapshot", None), on_date=getattr(args, "on_date", None))
+    if args.json:
+        print_json(status)
+        return
+    print(f"status: {status.status}")
+    if status.reason:
+        print(f"reason: {status.reason}")
+    if status.db_as_of:
+        print(f"確定日: {status.db_as_of.isoformat()}")
+    if status.entries_as_of:
+        print(f"出馬表の最終日: {status.entries_as_of.isoformat()}")
+    if status.snapshot_created_at:
+        print(f"作成: {status.snapshot_created_at.isoformat()}")
+    if status.accumulated_through:
+        print(f"蓄積: {status.accumulated_through.isoformat()}")
+    if status.days_behind is not None:
+        print(f"差: {status.days_behind}日")
+    if status.etl_mode or status.etl_current_dataspec:
+        print(
+            f"ETL: {status.etl_mode or '-'} {status.etl_current_dataspec or '-'} "
+            f"{status.etl_started_at or ''}"
+        )
+    if status.provisional_unconfirmed:
+        print("未確定: " + ", ".join(status.provisional_unconfirmed))
+    if status.detail and status.status != "ok":
+        print(f"詳細: {status.detail}")
+
+
+def _print_horse_summary(horse: Horse) -> None:
+    """テキスト表示。スナップショットの出所と、足りない理由を出す。"""
+    print(f"{horse.horse_name} ({horse.sex}) {horse.horse_id}")
+    if horse.data_as_of:
+        print(f"確定日: {horse.data_as_of.isoformat()}")
+    if horse.runs_source:
+        print(f"近走の出所: {horse.runs_source}")
+    if horse.gap_codes:
+        print(f"不足: {', '.join(horse.gap_codes)}")
+    _print_pedigree(horse)
+    print(f"近走: {len(horse.performances)}走")
+    for perf in horse.performances[:20]:
+        origin = perf.source or "-"
+        print(f"  [{origin}] {_format_performance(perf)}")
+    if horse.warning:
+        print(f"警告: {horse.warning}")
 
 
 def _print_pedigree(horse: Horse) -> None:
@@ -1510,20 +1590,47 @@ def main():
 
     horse_parser = subparsers.add_parser(
         "horse",
-        help="競走馬の近走・血統・脚質・調教を取得（確定したレース結果ではない）",
+        help="競走馬の近走・血統・馬別成績（スナップショット。確定した今走ではない）",
         description=(
-            "競走馬の近走成績、血統（父・母・母父）、通過順から集計した脚質、調教。"
-            "近走はログイン無しで見える成績だけ。netkeiba の資格情報は使わない。"
-            "過去走であり、確定したレース結果ではない。着順と払戻の精算は result を使う。"
-            "血統がページに無いときは null と warning。脚質はオッズやレース名からは作らない。"
-            "調教は競馬ブックと speedkeiba からは取らない。"
+            "10桁の登録番号で、収集用スナップショットの近走・血統・馬別成績を出す。"
+            "脚質は近走の通過順から集計する。調教は競馬ブックと speedkeiba からは取らない。"
             "当日のトラックバイアスは出さない（開催日が無いので accessD/JRADB を開かず、warning 付きの null）。"
-            "馬場状態・芝ダート・距離は近走の各行と、出馬表の race.track_bias にある。"
+            "最終確定日より後は蓄積した確定結果と、渡した出馬表が無いので馬柱は付かない。"
+            "スナップショットが無いときは "
+            "horse page is not supported until the JRA horse page is added "
+            "に datalab_unavailable の理由を足して終わる。ネットには出ない。"
+            "パスは --snapshot、環境変数 HRP_DATALAB_SNAPSHOT、"
+            "state_dir/datalab/snapshot.sqlite の順。"
         ),
     )
-    horse_parser.add_argument("horse_id", help="馬ID")
+    horse_parser.add_argument("horse_id", help="10桁の登録番号")
+    horse_parser.add_argument(
+        "--as-of",
+        dest="as_of",
+        type=_iso_date,
+        default=None,
+        help="この日より前の走だけ（YYYY-MM-DD）",
+    )
+    horse_parser.add_argument("--snapshot", default=None, help="スナップショットのパス")
     horse_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
     horse_parser.set_defaults(func=cmd_horse)
+
+    datalab_parser = subparsers.add_parser(
+        "datalab",
+        help="スナップショットと蓄積の状態",
+    )
+    datalab_sub = datalab_parser.add_subparsers(dest="datalab_command")
+    datalab_status = datalab_sub.add_parser(
+        "status",
+        help="スナップショットの確定日、蓄積、仮置きの未確定 ID。実 DB は開かない",
+    )
+    datalab_status.add_argument("--snapshot", default=None, help="スナップショットのパス")
+    datalab_status.add_argument(
+        "--date", dest="on_date", type=_iso_date, default=None, help="days_behind の対象日"
+    )
+    datalab_status.add_argument("--json", action="store_true", help="JSON形式で出力")
+    datalab_status.set_defaults(func=cmd_datalab_status)
+    datalab_parser.set_defaults(func=cmd_datalab)
 
     courses_parser = subparsers.add_parser("courses", help="コース情報を取得")
     courses_parser.add_argument("--venue", "-V", help="競馬場名")

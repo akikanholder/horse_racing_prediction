@@ -240,6 +240,27 @@ with TrackInfoService() as service:
 - `GET /api/races/{race_id}/horses` の `recent_performances` も同じ成績ページの公開分であり、そのレースの結果ではない。最大5走。
 - 着順の精算は `cli result` / `GET /api/races/{race_id}/result`。近走の行を今走の結果として使わない。
 
+## JRA-VAN スナップショット（近走・血統・馬別成績）
+
+近走・血統・馬別成績は、高田さんの PC にある JRA-VAN データラボの SQLite そのものではなく、そこから 1 回書き出した収集用スナップショットを読む。書き出しスクリプトは別の作業で、このリポジトリの `collect` はネットワークでは JRA 公式だけを取る。
+
+- スナップショットの形式は [docs/datalab-snapshot.md](docs/datalab-snapshot.md)。値は正規化済みで、スキーマ版は `1`。
+- 探す順は `--snapshot`、環境変数 `HRP_DATALAB_SNAPSHOT`、`$HRP_STATE_DIR/datalab/snapshot.sqlite`（`HRP_STATE_DIR` が無ければ `~/.local/state/horse_racing_prediction/datalab/snapshot.sqlite`）。
+- 確定結果として使う最終日は、表にある最大の日付ではない。`data_kubun` が確定のレースの最終日で、スナップショットでは `results_as_of` と `db_as_of` が同じ日。出馬表段階まで入っている最終日は `entries_as_of`。
+- `db_as_of` より後の確定結果は、box 側の `state_dir()/datalab/post_d.sqlite` に蓄積する。`result` が確定かつ完備のときだけ書き、同じレースの二度目は上書きする。記録に失敗しても取得結果は返し、warning に理由を残す。
+- 近走は、スナップショット（確定日以前）＋蓄積（確定日より後）＋出馬表の馬柱（まだ無い走だけ）を新しい順に最大 20 走。対象レースの開催日より前だけを使う。
+- スナップショットが読めないときは、馬単体は `horse page is not supported until the JRA horse page is added (datalab_unavailable: not_found)` のように理由コードを足して終わり、出走馬一覧は馬柱 4 走と warning `runs 5-20 are not on the JRA race card until the horse page is added` のまま。
+- スナップショットにいない馬は馬柱と蓄積だけで組み、`gap_codes` に `horse_not_in_snapshot`。出馬表の前走が確定日より後で蓄積に無いときは `last_run_not_accumulated`。初出走で馬柱も蓄積もスナップショットも無いときは `debut_profile_missing`。競走馬ページ（accessU）はこの理由が付いた馬だけを、別の作業で取る。
+- コード表と小数桁でまだ確定していない値は `backend/src/datalab/provisional.py` にまとめてある。`python -m backend.datalab.provisional` で一覧が出る。
+
+```bash
+python -m backend.cli horse 2019104308 --json
+python -m backend.cli horse 2019104308 --as-of 2026-12-06 --snapshot /path/to/snapshot.sqlite
+python -m backend.cli datalab status --date 2026-12-06 --json
+```
+
+`datalab status` は実 DB を開かない。`days_behind` は対象日と確定日の差で、差が開いていてもそれだけでは異常にしない。
+
 ## 確定結果
 
 `GET /api/races/{race_id}/result` と `python -m backend.cli result <race_id>` は、確定した1レースの着順と払戻を返す。マーク×着順の事後ログ用。レース前の期待値の入力に混ぜない。

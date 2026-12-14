@@ -52,6 +52,10 @@ class HorsePerformance(BaseModel):
     passing_order: str | None = Field(None, description="通過順位")
     last_3f: float | None = Field(None, description="上がり3F")
     prize_money: float | None = Field(None, description="賞金 (万円)")
+    source: str | None = Field(
+        None,
+        description="この1走の出所。datalab（スナップショット）/ post_d（蓄積した accessS）/ jra_card（出馬表の馬柱）",
+    )
 
 
 class PedigreeHorse(BaseModel):
@@ -59,6 +63,38 @@ class PedigreeHorse(BaseModel):
 
     name: str | None = Field(None, description="馬名。ページに無いときは null")
     horse_id: str | None = Field(None, description="netkeiba の馬ID。リンクが無いときは null")
+    breeding_no: str | None = Field(
+        None,
+        description="繁殖登録番号。競走馬の10桁登録番号とは別の番号体系",
+    )
+
+
+class PedigreeAncestor(BaseModel):
+    """``ketto1`` から ``ketto14`` の1枠。"""
+
+    slot: int = Field(..., description="1〜14。ketto1 が 1", ge=1, le=14)
+    breeding_no: str | None = Field(None, description="繁殖登録番号")
+    name: str | None = Field(None, description="馬名")
+
+
+class HorseStat(BaseModel):
+    """馬別成績の1行。距離帯・馬場などは ``key`` に入れる。"""
+
+    scope: str = Field(
+        ...,
+        description="career / venue_surface / surface_distance / going / direction",
+    )
+    key: str = Field(..., description="all、中山|芝、芝|1601-1800、芝|重、芝|右")
+    n1: int | None = Field(None, description="1着")
+    n2: int | None = Field(None, description="2着")
+    n3: int | None = Field(None, description="3着")
+    n_out: int | None = Field(None, description="着外")
+    starts: int | None = Field(None, description="出走数。取消・除外は含めない")
+    source: str | None = Field(
+        None,
+        description="datalab_se_ra / datalab_master / post_d。増分を足した行は +post_d",
+    )
+    as_of: date | None = Field(None, description="この数字の最終日")
 
 
 class Pedigree(BaseModel):
@@ -71,9 +107,16 @@ class Pedigree(BaseModel):
     sire: PedigreeHorse | None = Field(None, description="父")
     dam: PedigreeHorse | None = Field(None, description="母")
     damsire: PedigreeHorse | None = Field(None, description="母父")
+    ancestors: list[PedigreeAncestor] = Field(
+        default_factory=list,
+        description="slot 1〜14 の祖先。スナップショットの ketto1〜14。無いときは空",
+    )
     source: str | None = Field(
         None,
-        description="profile / netkeiba_ped / profile+netkeiba_ped。取れないときは null",
+        description=(
+            "profile / netkeiba_ped / profile+netkeiba_ped / datalab_snapshot / jra_html。"
+            "取れないときは null"
+        ),
     )
     warning: str | None = Field(
         None,
@@ -178,6 +221,26 @@ class Horse(BaseModel):
             "headless browser is not installed"
         ),
     )
+    runs_source: str | None = Field(
+        None,
+        description=(
+            "近走をどの出所で組んだか。"
+            "datalab / datalab+post_d / datalab+post_d+card / datalab+card / "
+            "post_d / post_d+card / card"
+        ),
+    )
+    data_as_of: date | None = Field(
+        None,
+        description="スナップショットの確定結果の最終日（results_as_of）。スナップショットが無いときは null",
+    )
+    stats: list[HorseStat] = Field(default_factory=list, description="馬別成績。長形式")
+    gap_codes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "accessU が必要になる理由。"
+            "horse_not_in_snapshot / last_run_not_accumulated / debut_profile_missing"
+        ),
+    )
 
     @model_validator(mode="after")
     def _fill_derived(self) -> "Horse":
@@ -245,6 +308,26 @@ class HorseBasicInfo(BaseModel):
         description=(
             "このレースの調教。競馬ブックの調教ページ、ログイン時の調教履歴、"
             "無ければ speedkeiba の重賞記事。どれにも無ければ null と warning"
+        ),
+    )
+    runs_source: str | None = Field(
+        None,
+        description=(
+            "近走をどの出所で組んだか。"
+            "datalab / datalab+post_d / datalab+post_d+card / datalab+card / "
+            "post_d / post_d+card / card"
+        ),
+    )
+    data_as_of: date | None = Field(
+        None,
+        description="スナップショットの確定結果の最終日。スナップショットが無いときは null",
+    )
+    stats: list[HorseStat] = Field(default_factory=list, description="馬別成績。長形式")
+    gap_codes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "accessU が必要になる理由。"
+            "horse_not_in_snapshot / last_run_not_accumulated / debut_profile_missing"
         ),
     )
 

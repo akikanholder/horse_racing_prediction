@@ -1186,6 +1186,20 @@ python -m backend.cli predictions roi --from 20261018 --edition day_before --jso
 
 HTTP の日付が読めないとき、範囲が逆のとき、`--by` や帯や `--bins` や `--race` や `--edition` が読めないときは 400。
 
+## JRA-VAN スナップショットの馬情報
+
+スナップショットがあるとき、`horse` と `GET /api/horses/{horse_id}` と `GET /api/races/{race_id}/horses` の近走・血統・馬別成績はネットの馬ページではなくスナップショットから組む。詳細は `docs/datalab-snapshot.md`。
+
+| 項目 | 取れるとき | 読めないとき |
+| --- | --- | --- |
+| 近走（最大20） | スナップショット（`db_as_of` 以前）＋ `post_d`（それより後の確定結果）＋出馬表の馬柱（未収録の走だけ）。1走の `source` は `datalab` / `post_d` / `jra_card` | 馬単体は null（404）と `datalab_unavailable: not_found` など。出走馬一覧は馬柱4走と `runs 5-20 are not on the JRA race card until the horse page is added` |
+| 血統 | `source=datalab_snapshot`。`ancestors` は slot 1〜14 | 出馬表の父・母・母父（`jra_html`）。欠けるときは `pedigree not on the race card` |
+| 馬別成績 `stats` | `horse_stats` に、蓄積の増分を `career` / `venue_surface` / `surface_distance` / `going` だけ足す。`direction` は足さず `stats_increment_partial` | 空 |
+
+`runs_source` は `datalab` / `datalab+post_d` / `datalab+post_d+card` / `datalab+card` / `post_d` / `post_d+card` / `card`。`data_as_of` はスナップショットの確定日。`gap_codes` は `horse_not_in_snapshot` / `last_run_not_accumulated` / `debut_profile_missing`。20走に満たないときは `fewer than 20 runs (n)`。スナップショットにいて 0 走のときは `debut`。
+
+スナップショットのパスは `--snapshot`、`HRP_DATALAB_SNAPSHOT`、`state_dir()/datalab/snapshot.sqlite` の順。蓄積は `state_dir()/datalab/post_d.sqlite`。`python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]` は実 DB を開かない。
+
 ## 対象外
 
 - 組み合わせ確率、レース前の期待値、買うかどうか、金額の決定（記録された金額と確定払戻からの精算は「予想記録」）
