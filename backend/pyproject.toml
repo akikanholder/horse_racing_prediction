@@ -42,6 +42,7 @@ packages = [
     "backend.scrapers",
     "backend.services",
     "backend.utils",
+    "backend.datalab",
 ]
 package-dir = { backend = "src" }
 
