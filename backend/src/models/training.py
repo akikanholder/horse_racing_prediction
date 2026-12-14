@@ -103,12 +103,28 @@ class Workout(BaseModel):
     final_workout: bool | None = Field(
         None, description="本追切の行（☆ または oikiri）のときだけ true。それ以外は null"
     )
+    source: str | None = Field(
+        None,
+        description="datalab_slop / datalab_wood / netkeiba。DB に無い項目は null",
+    )
     long_gap: bool | None = Field(
         None, description="日付に * があるとき true。記号だけの日付は null"
     )
     slope_reps: int | None = Field(None, description="坂路の回数。1回 のとき 1。無いときは null")
     section: str | None = Field(None, description="今回 / 前回連対時。speedkeiba の見出し")
     splits: list[TrainingSplit] = Field(default_factory=list, description="列名つきの時計")
+
+
+class TrainingCoverage(BaseModel):
+    """調教を DB がどこまで賄ったか。gap が残るときは sufficient だけでは揃ったと読まない。"""
+
+    datalab_through: date_type | None = Field(None, description="坂路とウッドの as_of の早い方")
+    gap_from: date_type | None = Field(None, description="スナップショットに無い最初の日")
+    gap_to: date_type | None = Field(None, description="対象日の前日。穴が無ければ null")
+    netkeiba: str = Field(
+        ...,
+        description="not_needed / ok / not_collected / stopped / cap",
+    )
 
 
 class Training(BaseModel):
@@ -123,13 +139,26 @@ class Training(BaseModel):
     )
     source: str | None = Field(
         None,
-        description="speedkeiba / keibabook_smart / keibabook_crireki。取れないときは null",
+        description="datalab / datalab+netkeiba / netkeiba。取れないときは null",
     )
+    sources: list[str] = Field(
+        default_factory=list,
+        description="各行の source。datalab_slop / datalab_wood / netkeiba",
+    )
+    coverage: TrainingCoverage | None = Field(None, description="DB の最終日と、残った穴")
     data_sufficiency: str = Field(
         ...,
         description="sufficient / thin / unavailable。日付つきの時計が2本未満は thin",
     )
     warning: str | None = Field(None, description="薄い、壊れている、ログインが要る、などの理由")
+
+
+DATALAB_GAP_PREFIX = "datalab_gap:"
+
+
+def gap_warning(through: date_type) -> str:
+    """穴が残っているとき。sufficient でもこの文を消さない。"""
+    return f"{DATALAB_GAP_PREFIX} workouts after {through.isoformat()} are not in the snapshot"
 
 
 def unavailable_training(warning: str) -> Training:
@@ -176,20 +205,22 @@ def build_training(
             warning=warning,
         )
     dated = [row for row in workouts if row.date and row.time and row.course]
+    gap = warning if warning and warning.startswith(DATALAB_GAP_PREFIX) else None
     if len(dated) >= 2:
         return Training(
             workouts=workouts,
             summary=summary,
             source=source,
             data_sufficiency="sufficient",
-            warning=None,
+            warning=gap,
         )
     if any(row.time for row in workouts) or summary is not None:
+        thin = f"{gap}; {TRAINING_THIN}" if gap else TRAINING_THIN
         return Training(
             workouts=workouts,
             summary=summary,
             source=source,
             data_sufficiency="thin",
-            warning=TRAINING_THIN,
+            warning=thin,
         )
     return unavailable_training(warning or TRAINING_NOT_ON_KEIBABOOK)
