@@ -47,7 +47,7 @@ packages = [
 package-dir = { backend = "src" }
 
 [tool.setuptools.package-data]
-backend = ["services/hrp.prediction.schema.json"]
+backend = ["services/hrp.prediction.schema.json", "utils/egress_allow.json"]
 
 [tool.ruff]
 line-length = 100

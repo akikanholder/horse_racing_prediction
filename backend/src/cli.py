@@ -1446,6 +1446,30 @@ def _apply_wait_policy(args: Any) -> None:
     set_wait_policy(True, None if minutes is None else float(minutes) * 60.0)
 
 
+def cmd_egress(args: Any) -> None:
+    """接続元を判定する。許可の proof に IP は残さない。"""
+    from backend.utils.egress import check_self, check_trace_file
+    from backend.utils.http_client import HTTPClient
+
+    now = datetime.now(TOKYO)
+    client = HTTPClient()
+    trace_file = getattr(args, "trace_file", None)
+    if trace_file:
+        proof = check_trace_file(Path(trace_file), client, now=now)
+    else:
+        proof = check_self(client, now=now)
+    if proof is None:
+        print("egress: not_allowed")
+        return
+    org = proof.org or ""
+    asn = "" if proof.asn is None else str(proof.asn)
+    print(
+        "egress: allowed "
+        f"id={proof.id} asn={asn} org={org} country={proof.country} "
+        f"matched_by={proof.matched_by} expires_at={proof.expires_at.isoformat()}"
+    )
+
+
 def cmd_host_state(args: Any) -> None:
     """Print the shared gate. A corrupt file is an error and is not rewritten."""
     gate = active_gate()
@@ -2079,6 +2103,19 @@ def main():
     )
     _prediction_flags(roi_parser)
     roi_parser.set_defaults(func=cmd_predictions_roi)
+
+    egress_parser = subparsers.add_parser(
+        "egress-check",
+        help="接続元を確かめる。出口は変えず、IP は残さない",
+    )
+    egress_mode = egress_parser.add_mutually_exclusive_group(required=True)
+    egress_mode.add_argument("--self", action="store_true", help="この環境の出口を見る")
+    egress_mode.add_argument(
+        "--from-browser-trace",
+        dest="trace_file",
+        help="ブラウザで保存した trace ファイル。調教の取得が使う経路",
+    )
+    egress_parser.set_defaults(func=cmd_egress)
 
     host_parser = subparsers.add_parser(
         "host-state",
