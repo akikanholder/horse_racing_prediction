@@ -32,6 +32,11 @@ def parse_win_odds(raw: object) -> float | None:
     rule = item_value("P2")
     if rule.get("unset_if_all_zero") and set(text) == {"0"}:
         return None
+    raw_int = int(text)
+    if "min_raw" in rule and raw_int < int(rule["min_raw"]):
+        return None
+    if "max_raw" in rule and raw_int > int(rule["max_raw"]):
+        return None
     divisor = int(rule["divisor"])
     if divisor <= 0:
         return None
@@ -72,7 +77,10 @@ def parse_last_3f(raw: object) -> float | None:
 
 
 def parse_last_4f(raw: object) -> float | None:
-    """後4F（秒）。"""
+    """レース単位の後4F（秒）。RA の ``kohan_4f`` を渡す。
+
+    SE の後4F は確定行がすべて ``000`` なので使わない。
+    """
     return _parse_furlong(raw, "kohan_4f_digits", "kohan_4f_divisor")
 
 
@@ -102,18 +110,30 @@ def parse_weight_carried(raw: object) -> float | None:
     text = _digits(raw)
     if text is None or set(text) == {"0"}:
         return None
-    divisor = int(item_value("P4")["futan_divisor"])
+    rule = item_value("P4")
+    divisor = int(rule["futan_divisor"])
     if divisor <= 0:
         return None
-    return int(text) / divisor
+    raw_int = int(text)
+    if "futan_min" in rule and raw_int < int(rule["futan_min"]):
+        return None
+    if "futan_max" in rule and raw_int > int(rule["futan_max"]):
+        return None
+    return raw_int / divisor
 
 
 def parse_body_weight(raw: object) -> int | None:
-    """馬体重（kg）。空と全 0 は未設定。"""
+    """馬体重（kg）。空・全 0・範囲外（999 以上を含む）は未設定。"""
     text = _digits(raw)
     if text is None or set(text) == {"0"}:
         return None
-    return int(text)
+    kilos = int(text)
+    rule = item_value("P4")
+    if "body_weight_min" in rule and kilos < int(rule["body_weight_min"]):
+        return None
+    if "body_weight_max_exclusive" in rule and kilos >= int(rule["body_weight_max_exclusive"]):
+        return None
+    return kilos
 
 
 def parse_body_weight_diff(sign: object, amount: object) -> int | None:
@@ -165,6 +185,16 @@ def parse_workout_total(raw: object) -> float | None:
 def parse_workout_lap(raw: object) -> float | None:
     """調教のラップ（秒）。3 桁を 10 で割る仮置き。"""
     return _fixed_clock(raw, digits_key="lap_digits", divisor_key="lap_divisor")
+
+
+def workout_sum_is_missing(total: float | None, laps: list[float]) -> bool:
+    """合計が無い、ラップが無い、または差がしきい値以上なら欠損。"""
+    rule = item_value("P14")
+    if not rule.get("mismatch_is_missing", True):
+        return False
+    if total is None or not laps:
+        return True
+    return abs(total - sum(laps)) + 1e-9 >= float(rule["mismatch_seconds"])
 
 
 def raw_clocks_all_zero(values: list[object] | tuple[object, ...]) -> bool:

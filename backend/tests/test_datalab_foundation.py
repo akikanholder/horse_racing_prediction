@@ -51,6 +51,7 @@ from backend.datalab.convert import (
     strip_fullwidth,
     workout_as_of_uses_fromtime,
     workout_lookback_days,
+    workout_sum_is_missing,
 )
 from backend.datalab.ids import (
     netkeiba_id_from_race_code,
@@ -97,13 +98,19 @@ def test_provisional_listing_matches_the_registry():
 def test_confirmed_flags_follow_s0():
     flags = {item.id: item.confirmed for item in items()}
     assert flags["P1"] is True
+    assert flags["P2"] is True
     assert flags["P5"] is True
+    assert flags["P7"] is True
     assert flags["P10"] is True
-    for item_id in ("P14", "P15", "P16", "P17", "P18", "P19", "P20", "P21", "P22"):
+    assert flags["P14"] is True
+    assert flags["P15"] is True
+    assert flags["P17"] is True
+    assert flags["P19"] is True
+    for item_id in ("P8", "P16", "P18", "P20", "P21", "P22"):
         assert flags[item_id] is False
     assert unconfirmed_ids() == [item.id for item in items() if not item.confirmed]
-    assert "P2" in unconfirmed_ids()
-    assert "P7" in unconfirmed_ids()
+    assert "P8" in unconfirmed_ids()
+    assert "P16" in unconfirmed_ids()
 
 
 def test_lookup_values_are_not_hardcoded_outside_provisional():
@@ -156,8 +163,8 @@ def test_track_going_and_unknown_codes_stay_empty():
     assert going_name("9") is None
     assert going_for_surface("ダート", "1", "4") == "不良"
     assert going_for_surface("芝", "2", "1") == "稍重"
-    assert going_for_surface("障害", "1", "3") is None
-    assert going_for_surface("障害", "0", "3") == "重"
+    assert going_for_surface("障害", "1", "3") == "良"
+    assert going_for_surface("障害", "0", "3") is None
     assert weather_name("1") == "晴"
     assert weather_name("8") is None
     assert sex_name("2") == "牝"
@@ -184,6 +191,9 @@ def test_swapping_a_provisional_value_changes_the_result(monkeypatch):
 def test_numeric_parsers_and_fullwidth_text():
     assert parse_win_odds("2303") == pytest.approx(230.3)
     assert parse_win_odds("0156") == pytest.approx(15.6)
+    assert parse_win_odds("0011") == pytest.approx(1.1)
+    assert parse_win_odds("9999") == pytest.approx(999.9)
+    assert parse_win_odds("0010") is None
     assert parse_win_odds("0000") is None
     assert parse_win_odds("") is None
     assert parse_win_odds("abcd") is None
@@ -197,8 +207,15 @@ def test_numeric_parsers_and_fullwidth_text():
     assert parse_time_sa("000") == "0.0"
     assert parse_weight_carried("530") == pytest.approx(53.0)
     assert parse_weight_carried("580") == pytest.approx(58.0)
+    assert parse_weight_carried("490") == pytest.approx(49.0)
+    assert parse_weight_carried("650") == pytest.approx(65.0)
+    assert parse_weight_carried("489") is None
     assert parse_weight_carried("000") is None
     assert parse_body_weight("480") == 480
+    assert parse_body_weight("342") == 342
+    assert parse_body_weight("998") == 998
+    assert parse_body_weight("999") is None
+    assert parse_body_weight("341") is None
     assert parse_body_weight("") is None
     assert parse_body_weight("000") is None
     assert parse_body_weight_diff("+", "4") == 4
@@ -262,6 +279,10 @@ def test_workout_clocks_match_the_schema_samples_and_follow_provisional(monkeypa
     assert parse_workout_total("494") is None
     assert parse_workout_lap("000") is None
     assert parse_workout_lap("15") is None
+    assert workout_sum_is_missing(49.4, [15.8, 17.0, 16.6]) is False
+    assert workout_sum_is_missing(49.4, [15.8, 17.0]) is True
+    assert workout_sum_is_missing(49.4, [49.2]) is True
+    assert workout_sum_is_missing(49.4, [49.3]) is False
     assert raw_clocks_all_zero(["0000", "000", ""]) is True
     assert raw_clocks_all_zero(["0494", "000"]) is False
     assert raw_clocks_all_zero(["", None]) is False

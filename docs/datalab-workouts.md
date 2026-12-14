@@ -6,16 +6,20 @@ PR-4 が決める契約。書き出しは PR-7。この文書の SQL は高田�
 
 ## 表
 
-| 種別 | データ種別 | レコード種別 | 表 | 行数（S0 の表） | `jra_data_state.record_count` |
-| --- | --- | --- | --- | --- | --- |
-| 坂路 | SLOP | HC | `hanro_chokyo` | 11,567,614 | 11,570,086（差 +2,472） |
-| ウッドチップ | WOOD | WC | `woodchip_chokyo` | 811,375 | 811,927（差 +552） |
+2026-12-14 の追補（高田さんが実 DB で読んだ結果）:
 
-差の原因は未解明。削除レコードを数えた、などとは書かない。S0 追補の問い 4 で手がかりを見る。
+| 種別 | 表 | 行数 | 調教日 |
+| --- | --- | --- | --- |
+| 坂路 | `hanro_chokyo` | 11,577,811 | 2003-01-02 〜 2026-12-13 |
+| ウッドチップ | `woodchip_chokyo` | 814,710 | 2021-07-27 〜 2026-12-13 |
+
+最初の S0（12/6）の表の行数（坂路 11,567,614、ウッド 811,375）と `jra_data_state.record_count`（11,570,086 と 811,927）との差は、その時点の未解明の事実のまま残す。12/14 の DB はそれより新しい。
+
+`data_kubun` は両方とも `1` だけ。`data_kubun='0'` は 0 件。有効な行は `1`。`tracen_kubun` は 0 と 1（美浦と栗東）。ウッドの `course` は、美浦（0）のとき常に 3、栗東（1）のとき常に 2。`babamawari` は 0 と 1。名称（A〜E、右/左）はまだ仮置き P16。`ketto_toroku_bango` で `kyosoba_master2` と結合できる（400 頭中 399 頭）。日付で絞る索引は `tracen_kubun` と `chokyo_nengappi` の組。
 
 主キーはどちらも `tracen_kubun`・`chokyo_nengappi`・`chokyo_jikoku`・`ketto_toroku_bango`。列はすべて TEXT。
 
-S0 の `jra_data_state`: SLOP は `fromtime=20261206172141`、`last_updated=2026-12-06 17:31:48`、`record_count=11570086`。WOOD は `fromtime=20261206172141`、`last_updated=2026-12-06 17:33:44`、`record_count=811927`。`MAX(chokyo_nengappi)` は S0 に無い。`fromtime` からは 12/6 午後までの取り込みと読めるが、確定ではない。最終日は仮に決めず、スナップショットの `workouts_*_as_of` を使う。
+DB は固定ではない。ファイルの更新時刻は 2026-12-14 10:30（日本時間）で、`race_shosai` の最終日は 12/13。スナップショットの `workouts_*_as_of` は、書き出したときの DB の有効行の `MAX(chokyo_nengappi)` を書く。コードに 12/13 を埋めない。今回の最終日は 12/13 なので、その日までなら DB を調教の主な取得元にできる。それより後は netkeiba で補うか、欠損にする。
 
 タイムゾーン表記の無い `insert_timestamp` と `last_updated` は UTC として読む（P10。確定済み）。`chokyo_nengappi` は日本時間の調教日、`chokyo_jikoku` は `HHMM`。
 
@@ -51,7 +55,7 @@ S0 の `jra_data_state`: SLOP は `fromtime=20261206172141`、`last_updated=2026
 
 ## 仮置き
 
-P14〜P22。すべて `confirmed=False`。値は `backend/datalab/provisional.py` だけに書く。一覧は `python -m backend.datalab.provisional`。
+P14（0.1 秒、合計 = ラップの和）は確定。坂路の直近 180 日 242,050 行で、2F・3F・4F とも 99.9% 超が一致した。合計またはラップが 0 の行、差が 0.2 秒以上の行は 0.05% 未満で、欠損にする。P15（美浦/栗東）と P17（`data_kubun=1` が有効）と P19（最終日はスナップショットの as_of）も確定。P16 の名称、P18、P20〜P22 は未確定。値は `backend/datalab/provisional.py` だけに書く。
 
 P15・P16 のトレセン、ウッドのコース、回りは、馬場コード（P6・P7）と共有しない。PR-5 の芝・重の集計には依存しない。
 
@@ -59,7 +63,7 @@ P15・P16 のトレセン、ウッドのコース、回りは、馬場コード�
 
 `DatalabReader.workouts` は、対象日より前、窓の中、各表の as_of 以前だけを新しい順に返す。as_of より後と、対象日以降は読まない。v1 は `snapshot_v1_no_workouts`。
 
-`workout_coverage` の `through` は坂路とウッドの as_of の早い方。どちらかが欠けると、欠けた側は空。対象日 D について、`(through, D−1]` の日数が 0 なら `covered`、1 以上なら `gap`、スナップショットが v1 か読めなければ `unavailable`。DB は固定なので、通常は D が `through` より先になり `gap` になる。直前の追い切りは DB に入らない。
+`workout_coverage` の `through` は坂路とウッドの as_of の早い方。as_of は書き出した DB の最終調教日で、コードに固定しない。対象日 D について、`(through, D−1]` の日数が 0 なら `covered`。DB の最終日までなら DB が主な取得元になる。それより後は netkeiba か欠損。
 
 ## S0 追補で確かめる問い
 
@@ -77,10 +81,10 @@ P15・P16 のトレセン、ウッドのコース、回りは、馬場コード�
 
 ## PR-5 の前提
 
-PR-4 の調教と `collect` とスナップショット v2 は、馬場状態コードにも芝・重の集計にも依存しない。調教の `course` と `direction` は P15・P16 で、P6・P7 と共有しない。
+PR-4 の調教と `collect` とスナップショット v2 は、馬場状態コードにも芝・重の集計にも依存しない。調教の `course` と `direction` は P16 で、P6・P7 と共有しない。
 
-S0 では、`kyosoba_master2` の `shiba_omo_*` と、SE+RA で数えた芝・重が、10 頭中 4 頭しか一致していない。一致しない 6 頭は、すべて SE+RA 側の `starts_counted = 0`。原因は未解明。次は読み取り専用の確認で、この PR では実行しない。
+2026-12-14 の追補で、S0 の不一致は解けた。合わなかった 6 頭は生年 1938〜1965 年で、`umagoto_race_joho`（SE）に走が 1 件もない。マスタの `shiba_omo_*` には SE より前の通算が入っていて、それと SE+RA を比べていた。コードの判定は誤っていない。一致した 4 頭（生年 1969〜1979）は、トラック帯が芝かつ芝列が 3、でも一致した。
 
-- 確定レースの `shiba_babajotai_code` と `dirt_babajotai_code` の値の分布。`SELECT shiba_babajotai_code, COUNT(*) FROM race_shosai WHERE data_kubun IN ('7') GROUP BY shiba_babajotai_code`。ダートも同じ。
-- トラックコード別の馬場コード。`SELECT track_code, shiba_babajotai_code, dirt_babajotai_code, COUNT(*) FROM race_shosai WHERE data_kubun IN ('7') GROUP BY track_code, shiba_babajotai_code, dirt_babajotai_code`。
-- 公式で確認済みの重馬場開催日について、その日の `shiba_babajotai_code` と `dirt_babajotai_code` の値。日は開催日で指定し、馬は出さない。
+PR-5 は SE+RA から数える。トラック帯で芝・ダート・障害を分け、芝は芝列、ダートはダ列、障害は芝列。RA の `data_kubun` が 7 の行だけ。マスタの `shiba_omo_*` は、SE の範囲にいる馬の検算だけに使う。
+
+馬場の事実（確定レース 140,529 件）: 芝のレースは芝列だけが 1〜4 でダ列は 0。ダートはその逆。障害は芝列が必ず入り、ダ列も入るのが 3,203 件、芝列だけが 2,283 件。障害は芝列で判定する（P7、確定）。

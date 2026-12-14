@@ -101,18 +101,17 @@ def going_name(code: object) -> str | None:
 
 
 def going_for_surface(surface: str | None, shiba_code: object, dirt_code: object) -> str | None:
-    """芝は芝の列、ダートはダートの列。障害は片側だけ入っているときだけ使う。"""
+    """芝は芝の列、ダートはダートの列。障害は P7 の列（確定は芝列）。"""
     if surface == "芝":
         return going_name(shiba_code)
     if surface == "ダート":
         return going_name(dirt_code)
     if surface == "障害":
-        turf = going_name(shiba_code)
-        dirt = going_name(dirt_code)
-        if turf and not dirt:
-            return turf
-        if dirt and not turf:
-            return dirt
+        column = item_value("P7").get("jump_uses")
+        if column == "shiba":
+            return going_name(shiba_code)
+        if column == "dirt":
+            return going_name(dirt_code)
     return None
 
 

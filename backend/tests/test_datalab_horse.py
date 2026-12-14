@@ -277,7 +277,8 @@ def test_cli_horse_and_datalab_status(tmp_path, monkeypatch, capsys):
     assert status.entries_as_of == date(2026, 12, 6)
     assert status.days_behind == 7
     assert status.gap_dates == [date(2026, 12, 6)]
-    assert "P2" in status.provisional_unconfirmed
+    assert "P16" in status.provisional_unconfirmed
+    assert "P2" not in status.provisional_unconfirmed
     assert "P1" not in status.provisional_unconfirmed
     assert status.etl_current_dataspec == "RCVN"
     cmd_datalab_status(argparse.Namespace(snapshot=str(missing), on_date=None, json=True))
