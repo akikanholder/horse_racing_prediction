@@ -31,7 +31,7 @@ EV（競馬予想）が CLI と HTTP JSON を読む契約は [docs/ev-contract.m
   - 取れないレースは `odds_unavailable`（予想を見送り）
   - 直近開催より前の最終オッズは `final_odds_unavailable`
 - **netkeiba**
-  - 調教ページだけを後続の PR で接続する。この版では取得しない
+  - 調教は `https://race.netkeiba.com/race/oikiri.html` だけ。接続元が許可されたときだけ。ブロックされたらその場で止める
 - **南関（NAR）**
   - 未対応。南関形の race id は未対応を返す。`--circuit nar` は選べない
 
@@ -49,7 +49,7 @@ EV（競馬予想）が CLI と HTTP JSON を読む契約は [docs/ev-contract.m
    - 血統（父、母、母父）
    - 調教師、馬主
    - 過去の成績
-   - 調教は未収集（枠だけ残す。競馬ブックと speedkeiba は使わない）
+   - 調教は、スナップショットの最終日までは DB（坂路・ウッドのタイム）。それより後は、接続元が許可されたときの netkeiba。コメントや脚色は DB には無い
 
 3. **コース情報** (Course)
    - 競馬場データ（周回距離、直線距離）

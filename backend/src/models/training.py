@@ -26,7 +26,7 @@ TRAINING_LOGIN_FAILED = "training keibabook login failed"
 TRAINING_HISTORY_EMPTY = "training history empty on keibabook"
 TRAINING_HISTORY_REQUIRES_LOGIN = "training history requires keibabook login"
 TRAINING_UMACD_UNMAPPED = "training unavailable: keibabook umacd was not on a source page"
-TRAINING_NOT_FETCHED = "training not fetched: keibabook and speedkeiba are disabled"
+TRAINING_NOT_FETCHED = "training not fetched: use collect; netkeiba needs an egress proof"
 
 _HARD_WARNINGS = frozenset(
     {

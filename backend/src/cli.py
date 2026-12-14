@@ -1446,6 +1446,111 @@ def _apply_wait_policy(args: Any) -> None:
     set_wait_policy(True, None if minutes is None else float(minutes) * 60.0)
 
 
+def cmd_collect(args: Any) -> None:
+    """開催の出馬表・馬・オッズ・馬場・調教を、ローカルの JSON に出す。"""
+    from backend.services.collection_service import collect_meeting
+    from backend.services.track_info_service import TrackInfoService
+    from backend.utils.egress import load_proof
+    from backend.utils.http_client import HTTPClient
+
+    class _Live:
+        def __init__(self) -> None:
+            self.races = RaceService(snapshot_path=args.snapshot)
+            self.tracks = TrackInfoService()
+
+        def list_races(self, on: date, venue: str) -> list[str]:
+            return [
+                race.race_id
+                for race in self.races.get_races_for_date(on)
+                if race.venue == venue
+            ]
+
+        def card(self, race_id: str):
+            return self.races.get_race_card(race_id, expect_date=args.on, expect_venue=args.venue)
+
+        def odds(self, race_id: str):
+            return self.races.get_race_odds(race_id)
+
+        def track(self, on: date, venue: str):
+            return self.tracks.get_track_info_from_jra(venue, race_date=on)
+
+    now = datetime.now(TOKYO)
+    report, code = collect_meeting(
+        args.on,
+        args.venue,
+        race_ids=[args.race_id] if args.race_id else None,
+        snapshot_path=args.snapshot,
+        source=_Live(),
+        proof=load_proof(args.proof, now=now),
+        fetch=HTTPClient(),
+        now=now,
+        as_of=args.as_of,
+    )
+    text = report.model_dump_json(indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    raise SystemExit(code)
+
+
+def cmd_training(args: Any) -> None:
+    """サブコマンドが無いときは使い方を出して終わる。"""
+    if getattr(args, "training_command", None):
+        return
+    print(
+        "使い方: python -m backend.cli training fetch RACE_ID --egress-proof ID、"
+        "または training import --race-id RACE_ID --page FILE --egress-proof ID"
+    )
+    sys.exit(1)
+
+
+def cmd_training_fetch(args: Any) -> None:
+    """有効な proof があるときだけ、中間の調教を 1 回開く。"""
+    from backend.scrapers.netkeiba_training import fetch_oikiri
+    from backend.utils.egress import load_proof
+    from backend.utils.http_client import HTTPClient
+
+    now = datetime.now(TOKYO)
+    result = fetch_oikiri(
+        args.race_id,
+        kai=args.kai,
+        day_number=args.day,
+        race_date=args.race_date,
+        proof=load_proof(args.proof, now=now),
+        fetch=HTTPClient(),
+        now=now,
+    )
+    print_json({"status": result.status, "reason": result.reason, "horses": list(result.by_horse)})
+
+
+def cmd_training_import(args: Any) -> None:
+    """保存した HTML を解析する。proof が無効なら取り込まない。"""
+    from backend.scrapers.netkeiba_training import import_oikiri
+    from backend.utils.egress import load_proof
+
+    now = datetime.now(TOKYO)
+    result = import_oikiri(
+        args.race_id,
+        Path(args.page),
+        kai=args.kai,
+        day_number=args.day,
+        race_date=args.race_date,
+        proof=load_proof(args.proof, now=now),
+        now=now,
+    )
+    print_json(
+        {
+            "status": result.status,
+            "reason": result.reason,
+            "horses": {
+                name: [row.model_dump(mode="json") for row in rows]
+                for name, rows in result.by_horse.items()
+            },
+        }
+    )
+
+
 def cmd_egress(args: Any) -> None:
     """接続元を判定する。許可の proof に IP は残さない。"""
     from backend.utils.egress import check_self, check_trace_file
@@ -2116,6 +2221,41 @@ def main():
         help="ブラウザで保存した trace ファイル。調教の取得が使う経路",
     )
     egress_parser.set_defaults(func=cmd_egress)
+
+    collect_parser = subparsers.add_parser(
+        "collect",
+        help="開催の出馬表・馬・オッズ・馬場・調教を集める。Drive には書かない",
+    )
+    collect_parser.add_argument("--date", dest="on", type=date.fromisoformat, required=True)
+    collect_parser.add_argument("--venue", required=True)
+    collect_parser.add_argument("--race-id", default=None)
+    collect_parser.add_argument("--snapshot", default=None)
+    collect_parser.add_argument("--as-of", type=date.fromisoformat, default=None)
+    collect_parser.add_argument("--out", default=None, help="ローカルの JSON。Drive には書かない")
+    collect_parser.add_argument("--egress-proof", dest="proof", default=None)
+    collect_parser.set_defaults(func=cmd_collect)
+
+    training_parser = subparsers.add_parser(
+        "training",
+        help="調教。netkeiba は接続元が許可されたときだけ",
+    )
+    training_sub = training_parser.add_subparsers(dest="training_command")
+    training_fetch = training_sub.add_parser("fetch", help="中間の調教を 1 回開く")
+    training_fetch.add_argument("race_id")
+    training_fetch.add_argument("--kai", type=int, default=None)
+    training_fetch.add_argument("--day", type=int, default=None)
+    training_fetch.add_argument("--date", dest="race_date", type=date.fromisoformat, default=None)
+    training_fetch.add_argument("--egress-proof", dest="proof", default=None)
+    training_fetch.set_defaults(func=cmd_training_fetch)
+    training_import = training_sub.add_parser("import", help="保存した HTML を解析する")
+    training_import.add_argument("--race-id", required=True)
+    training_import.add_argument("--page", required=True)
+    training_import.add_argument("--kai", type=int, default=None)
+    training_import.add_argument("--day", type=int, default=None)
+    training_import.add_argument("--date", dest="race_date", type=date.fromisoformat, default=None)
+    training_import.add_argument("--egress-proof", dest="proof", default=None)
+    training_import.set_defaults(func=cmd_training_import)
+    training_parser.set_defaults(func=cmd_training)
 
     host_parser = subparsers.add_parser(
         "host-state",

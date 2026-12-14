@@ -1200,6 +1200,20 @@ HTTP の日付が読めないとき、範囲が逆のとき、`--by` や帯や `
 
 スナップショットのパスは `--snapshot`、`HRP_DATALAB_SNAPSHOT`、`state_dir()/datalab/snapshot.sqlite` の順。蓄積は `state_dir()/datalab/post_d.sqlite`。`python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]` は実 DB を開かない。
 
+## 収集 `collect`
+
+`python -m backend.cli collect --date YYYY-MM-DD --venue 中京 [--race-id ID] [--snapshot PATH] [--as-of YYYY-MM-DD] [--out FILE] [--egress-proof ID]`
+
+開催（日付 × 競馬場）の、その日の出走馬だけを出す。項目は出馬表、馬情報、オッズ、馬場、調教。確定結果・払戻・CSV は出さない。`--out` はローカルのファイルで、Drive には書かない。`--as-of` は馬の近走と調教を見る日。省略すると `--date`。
+
+最初に `datalab_status`（`results_as_of`、`entries_as_of`、`days_behind`、ETL、`workouts_slop_as_of`、`workouts_wood_as_of`、`workouts_through`）。差が開いていても `stale` にはしない。`gap_dates` はスナップショット v2 の `meeting_days` があるときだけ。v1 は `gap_dates` が null で、warning `meeting_calendar_unavailable`。開催日を曜日から推測しない。
+
+項目の `status` は `ok` / `missing` / `not_collected` / `cooldown` / `cap` / `datalab_gap` / `datalab_unavailable` / `partial`。`partial` は調教のうち、DB の分は取れて穴が残るとき。`reason` の例は `jra_cooldown: host=… next_attempt_at=…`、`egress_not_allowed`、`daily_cap`。`skip_reason` はオッズが取れず予想を見送るレース。
+
+調教の取得元は、DB が最終日まで、それより後は netkeiba。接続元が許可されないときは netkeiba へ 1 本も送らず、`not_collected`、理由 `egress_not_allowed`（表示は「未接続のため未取得」）。DB が `covered` なら netkeiba は取らない。調教が失敗しても他の項目は最後まで走り、そのときの終了コードは 0。JRA の cooldown は終了コード 3。JRA の停止・上限・ポリシー違反は 1。
+
+調教の `source` は `datalab` / `datalab+netkeiba` / `netkeiba`。`coverage` に `datalab_through` と穴の日付、`netkeiba`（`not_needed` / `ok` / `not_collected` / `stopped` / `cap`）がある。日付つきの時計が 2 本以上なら `data_sufficiency` は `sufficient` のまま。穴が残るときは warning `datalab_gap: workouts after YYYY-MM-DD are not in the snapshot` を残す。DB の調教にコメント・脚色・併せ馬は無い。評価ルールはこのコマンドでは変えない。
+
 ## 対象外
 
 - 組み合わせ確率、レース前の期待値、買うかどうか、金額の決定（記録された金額と確定払戻からの精算は「予想記録」）

@@ -43,6 +43,11 @@ class DatalabStatus(BaseModel):
     etl_current_dataspec: str | None = None
     etl_started_at: str | None = None
     etl_message: str | None = None
+    workouts_slop_as_of: date | None = Field(None, description="坂路の最終調教日。v1 は null")
+    workouts_wood_as_of: date | None = Field(None, description="ウッドの最終調教日。v1 は null")
+    workouts_through: date | None = Field(
+        None, description="坂路とウッドの早い方。片方が無ければ null"
+    )
     detail: str | None = Field(None, description="schema_mismatch / unreadable の補足")
 
 
@@ -74,6 +79,8 @@ def datalab_status(
         days = None
         if on_date is not None:
             days = (on_date - reader.db_as_of).days
+        slop_as_of, wood_as_of = reader.workouts_as_of()
+        through = min(slop_as_of, wood_as_of) if slop_as_of and wood_as_of else None
         return DatalabStatus(
             status="ok",
             db_as_of=reader.db_as_of,
@@ -88,6 +95,9 @@ def datalab_status(
             etl_current_dataspec=meta.get("etl_current_dataspec") or None,
             etl_started_at=meta.get("etl_started_at") or None,
             etl_message=meta.get("etl_message") or None,
+            workouts_slop_as_of=slop_as_of,
+            workouts_wood_as_of=wood_as_of,
+            workouts_through=through,
         )
     finally:
         reader.close()
