@@ -132,6 +132,44 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "message",
     ),
     "kaisaibi": ("kaisaibi",),
+    "hanro_chokyo": (
+        "insert_timestamp",
+        "update_timestamp",
+        "record_shubetsu_id",
+        "data_kubun",
+        "data_sakusei_nengappi",
+        "tracen_kubun",
+        "chokyo_nengappi",
+        "chokyo_jikoku",
+        "ketto_toroku_bango",
+        "time_gokei_4furlong",
+        "lap_time_4furlong",
+        "time_gokei_3furlong",
+        "lap_time_3furlong",
+        "time_gokei_2furlong",
+        "lap_time_2furlong",
+        "lap_time_1furlong",
+    ),
+    "woodchip_chokyo": (
+        "insert_timestamp",
+        "update_timestamp",
+        "record_shubetsu_id",
+        "data_kubun",
+        "data_sakusei_nengappi",
+        "tracen_kubun",
+        "chokyo_nengappi",
+        "chokyo_jikoku",
+        "ketto_toroku_bango",
+        "course",
+        "babamawari",
+        "yobi",
+        *(
+            column
+            for furlong in range(10, 1, -1)
+            for column in (f"time_gokei_{furlong}furlong", f"laptime_{furlong}furlong")
+        ),
+        "laptime_1furlong",
+    ),
 }
 
 

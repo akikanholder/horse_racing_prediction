@@ -45,6 +45,41 @@ def is_confirmed_data_kubun(raw: object) -> bool:
     return any(cand in allowed for cand in _candidates(raw))
 
 
+def _named(table: dict[str, object], raw: object) -> str | None:
+    name = _lookup(table, raw)
+    return name if isinstance(name, str) else None
+
+
+def tracen_name(raw: object) -> str | None:
+    """トレセン。表に無い値は ``None``。"""
+    return _named(item_value("P15"), raw)
+
+
+def wood_course_name(raw: object) -> str | None:
+    """ウッドのコース名。表に無い値は ``None``。"""
+    return _named(item_value("P16")["course"], raw)
+
+
+def wood_direction_name(raw: object) -> str | None:
+    """ウッドの回り。表に無い値は ``None``。馬場の回りとは別の表。"""
+    return _named(item_value("P16")["babamawari"], raw)
+
+
+def _kubun_in(raw: object, key: str) -> bool:
+    allowed = {str(item) for item in item_value("P17")[key]}
+    return any(cand in allowed for cand in _candidates(raw))
+
+
+def is_valid_workout_kubun(raw: object) -> bool:
+    """調教として読む ``data_kubun`` か。NULL と空は読まない。"""
+    return _kubun_in(raw, "valid")
+
+
+def is_deleted_workout_kubun(raw: object) -> bool:
+    """削除を表す調教の ``data_kubun`` か。書き出しは入れない。"""
+    return _kubun_in(raw, "deleted")
+
+
 def track_parts(code: object) -> tuple[str | None, str | None]:
     """``(芝/ダート/障害, 右/左/直線)``。不明なコードは両方 ``None``。"""
     table = item_value("P6")

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from backend.datalab.provisional import item_value
 
 
@@ -138,6 +140,106 @@ def parse_place(raw: object) -> int | None:
     if text is None or set(text) == {"0"}:
         return None
     return int(text)
+
+
+def _fixed_clock(raw: object, *, digits_key: str, divisor_key: str) -> float | None:
+    """P14 の桁と除数で秒にする。桁が違う、空、全 0 は ``None``。"""
+    rule = item_value("P14")
+    text = _digits(raw)
+    width = int(rule[digits_key])
+    if text is None or len(text) != width:
+        return None
+    if rule.get("unset_if_all_zero") and set(text) == {"0"}:
+        return None
+    divisor = int(rule[divisor_key])
+    if divisor <= 0:
+        return None
+    return int(text) / divisor
+
+
+def parse_workout_total(raw: object) -> float | None:
+    """調教の合計時計（秒）。4 桁を 10 で割る仮置き。"""
+    return _fixed_clock(raw, digits_key="total_digits", divisor_key="total_divisor")
+
+
+def parse_workout_lap(raw: object) -> float | None:
+    """調教のラップ（秒）。3 桁を 10 で割る仮置き。"""
+    return _fixed_clock(raw, digits_key="lap_digits", divisor_key="lap_divisor")
+
+
+def raw_clocks_all_zero(values: list[object] | tuple[object, ...]) -> bool:
+    """計測された時計がすべて 0 なら書く対象にしない。空だけの行は 0 の行ではない。"""
+    rule = item_value("P14")
+    if not rule.get("unset_if_all_zero"):
+        return False
+    saw_zero = False
+    for raw in values:
+        text = _digits(raw)
+        if text is None:
+            continue
+        if set(text) != {"0"}:
+            return False
+        saw_zero = True
+    return saw_zero
+
+
+def parse_chokyo_date(raw: object) -> str | None:
+    """``YYYYMMDD`` を ``YYYY-MM-DD`` にする。日付として成立しない値は ``None``。"""
+    text = _digits(raw)
+    if text is None or len(text) != 8:
+        return None
+    year, month, day = int(text[:4]), int(text[4:6]), int(text[6:8])
+    try:
+        parsed = date(year, month, day)
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def parse_chokyo_time(raw: object) -> str | None:
+    """``HHMM`` を ``HH:MM`` にする。時が 24 以上、分が 60 以上は ``None``。"""
+    text = _digits(raw)
+    if text is None or len(text) != 4:
+        return None
+    hour, minute = int(text[:2]), int(text[2:])
+    if hour > 23 or minute > 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def snapshot_workout_window_days() -> int:
+    """スナップショットに書く調教の日数（P18）。"""
+    return int(item_value("P18")["workouts_window_days"])
+
+
+def workout_as_of_uses_fromtime() -> bool:
+    """最終日に ``fromtime`` を使うか。仮置きは使わない（P19）。"""
+    return bool(item_value("P19")["use_fromtime"])
+
+
+def same_day_workouts_kept_together() -> bool:
+    """同じ馬・同じ日の坂路とウッドを両方残すか（P20）。"""
+    return item_value("P20")["same_horse_same_day"] == "keep_both"
+
+
+def workout_lookback_days() -> int:
+    """組み立てで見る、対象日より前の日数（P21）。"""
+    return int(item_value("P21")["lookback_days"])
+
+
+def gap_threshold_days() -> int:
+    """この日数を超える穴を gap とする（P21）。"""
+    return int(item_value("P21")["gap_if_more_than_days"])
+
+
+def egress_asns() -> list[int]:
+    """許可する ASN（P22）。回線での確認はまだ無い。"""
+    return [int(item) for item in item_value("P22")["asns"]]
+
+
+def egress_country() -> str:
+    """許可する国（P22）。"""
+    return str(item_value("P22")["country"])
 
 
 def passing_order(*corners: object) -> str | None:
