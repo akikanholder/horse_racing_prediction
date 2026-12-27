@@ -74,9 +74,7 @@ def _weekly_cell_date(text: str, today: datetime) -> datetime | None:
     """
     month_and_day = re.search(r"(\d{1,2})月\s*(\d{1,2})日", text)
     if month_and_day:
-        return _weekly_month_day(
-            today, int(month_and_day.group(1)), int(month_and_day.group(2))
-        )
+        return _weekly_month_day(today, int(month_and_day.group(1)), int(month_and_day.group(2)))
     day_only = re.search(r"(\d{1,2})日", text)
     if day_only is None:
         return None
@@ -106,6 +104,7 @@ def _weekly_month_day(today: datetime, month: int, day: int) -> datetime | None:
         return datetime(year, month, day)
     except ValueError:
         return None
+
 
 _INDEX_TAB = re.compile(r"^index\d*\.html$", re.IGNORECASE)
 _MEASUREMENT_SECTIONS = ("馬場状態", "クッション値", "含水率")
@@ -981,7 +980,7 @@ class JRATrackScraper(BaseScraper):
             turf=turf_info,
             dirt=dirt_info,
             grass_info=self._extract_grass_info(soup),
-            weekly_info=self._extract_weekly_info(soup),
+            weekly_info=self._extract_weekly_info(soup, race_date),
             source="JRA",
             measured_at=measured_at,
             warning=None,
@@ -1032,23 +1031,31 @@ class JRATrackScraper(BaseScraper):
     def _extract_track_condition(
         self, soup: BeautifulSoup, course_type: CourseType
     ) -> TrackCondition:
-        """Extract track condition for a specific course type."""
-        course_name = course_type.value
+        """Going printed for 芝 or ダート. 不良 is not read as 良."""
+        structured = _going_from_course_cell(soup, course_type)
+        if structured != TrackCondition.UNKNOWN:
+            return structured
 
-        text = soup.get_text()
-        pattern = rf"{course_name}[^\n]*?([良稍重不良]+)"
-        match = re.search(pattern, text)
-        if match:
-            return TrackCondition.from_string(match.group(1))
+        course_name = course_type.value
+        text = soup.get_text("\n")
+        labeled = re.search(
+            rf"{re.escape(course_name)}\s*[：:]\s*(不良|稍重|重|良)",
+            text,
+        )
+        if labeled:
+            return TrackCondition.from_string(labeled.group(1))
 
         sections = soup.find_all(["h4", "h5", "dt", "th"])
         for section in sections:
-            if course_name in section.get_text():
-                next_elem = section.find_next(["dd", "td", "p", "span"])
-                if next_elem:
-                    for cond in TrackCondition:
-                        if cond.value in next_elem.get_text():
-                            return cond
+            heading = section.get_text(" ", strip=True)
+            if heading != course_name:
+                continue
+            next_elem = section.find_next(["dd", "td", "p", "span"])
+            if next_elem is None:
+                continue
+            parsed = _going_from_printed(next_elem.get_text())
+            if parsed != TrackCondition.UNKNOWN:
+                return parsed
 
         return TrackCondition.UNKNOWN
 
@@ -1197,19 +1204,21 @@ class JRATrackScraper(BaseScraper):
         """Extract grass length and course information."""
         text = soup.get_text()
 
-        native_grass = None
-        western_grass = None
-
-        native_match = re.search(r"野芝[^\d]*(\d+)[^\d]+(\d+)", text)
-        if native_match:
-            native_grass = (float(native_match.group(1)), float(native_match.group(2)))
-
-        western_match = re.search(r"洋芝[^\d]*(\d+)[^\d]+(\d+)", text)
-        if western_match:
-            western_grass = (
-                float(western_match.group(1)),
-                float(western_match.group(2)),
-            )
+        table_lengths = _grass_lengths_from_table(soup)
+        if table_lengths is not None:
+            native_grass, western_grass = table_lengths
+        else:
+            native_grass = None
+            western_grass = None
+            native_match = re.search(r"野芝[^\d]*(\d+)[^\d]+(\d+)", text)
+            if native_match:
+                native_grass = (float(native_match.group(1)), float(native_match.group(2)))
+            western_match = re.search(r"洋芝[^\d]*(\d+)[^\d]+(\d+)", text)
+            if western_match:
+                western_grass = (
+                    float(western_match.group(1)),
+                    float(western_match.group(2)),
+                )
 
         course_name = None
         course_match = re.search(r"使用コース[^\n]*?([ABC])コース", text)
@@ -1231,9 +1240,17 @@ class JRATrackScraper(BaseScraper):
 
         return None
 
-    def _extract_weekly_info(self, soup: BeautifulSoup) -> list[WeeklyInfo]:
-        """Extract weekly weather information."""
-        weekly_info = []
+    def _extract_weekly_info(
+        self, soup: BeautifulSoup, page_date: datetime | None = None
+    ) -> list[WeeklyInfo]:
+        """Weekly weather, rainfall, and watering aligned to the printed dates.
+
+        The live table has an empty corner header. Date cells and the 天候 /
+        雨量 / 散水 values are paired by column, not by the raw cell index of
+        a date row that still includes that corner.
+        """
+        weekly_info: list[WeeklyInfo] = []
+        reference = page_date or tokyo_now()
 
         tables = soup.find_all("table")
         for table in tables:
@@ -1254,22 +1271,21 @@ class JRATrackScraper(BaseScraper):
                     first_cell = cells[0].get_text().strip()
 
                     if "天候" in first_cell:
-                        weather_row = cells[1:]
+                        weather_row = _weekly_value_cells(cells, "天候")
                     elif "雨量" in first_cell:
-                        rainfall_row = cells[1:]
+                        rainfall_row = _weekly_value_cells(cells, "雨量")
                     elif "散水" in first_cell:
-                        watering_row = cells[1:]
+                        watering_row = _weekly_value_cells(cells, "散水")
                     elif any("日（" in c.get_text() for c in cells):
                         date_row = cells
 
                 if date_row:
-                    for i, date_cell in enumerate(date_row):
-                        date_text = date_cell.get_text().strip()
-                        dated = _weekly_cell_date(date_text, tokyo_now())
-                        if dated is None:
-                            continue
-                        date = dated
-
+                    dated_cells: list[tuple[Tag, datetime]] = []
+                    for cell in date_row:
+                        dated = _weekly_cell_date(cell.get_text().strip(), reference)
+                        if dated is not None:
+                            dated_cells.append((cell, dated))
+                    for i, (_date_cell, day) in enumerate(dated_cells):
                         weather = Weather.UNKNOWN
                         if weather_row and i < len(weather_row):
                             weather_text = weather_row[i].get_text().strip()
@@ -1286,7 +1302,7 @@ class JRATrackScraper(BaseScraper):
 
                         weekly_info.append(
                             WeeklyInfo(
-                                date=date,
+                                date=day,
                                 weather=weather,
                                 rainfall_mm=rainfall,
                                 watering=watering,
@@ -1312,6 +1328,104 @@ class JRATrackScraper(BaseScraper):
             List of tuples (code, name)
         """
         return list(self.RACECOURSE_MAPPING.items())
+
+
+_GOING_LABELS = ("不良", "稍重", "重", "良")
+
+
+def _going_from_printed(text: str) -> TrackCondition:
+    """A printed going. 不良 is matched before the 良 inside it."""
+    compact = re.sub(r"\s+", "", text or "")
+    if not compact:
+        return TrackCondition.UNKNOWN
+    exact = TrackCondition.from_string(compact)
+    if exact != TrackCondition.UNKNOWN:
+        return exact
+    for label in _GOING_LABELS:
+        if compact == label or compact.startswith(label):
+            return TrackCondition.from_string(label)
+    return TrackCondition.UNKNOWN
+
+
+def _going_from_course_cell(soup: BeautifulSoup, course_type: CourseType) -> TrackCondition:
+    """Going in the live 馬場状態 cell for 芝 or ダート."""
+    slot = "turf" if course_type == CourseType.TURF else "dirt"
+    for selector in (
+        f"#course_condition .cell.{slot} .content p",
+        f".line.condition .cell.{slot} .content p",
+        f".cell.{slot} .data_list_unit .content p",
+    ):
+        node = soup.select_one(selector)
+        if not isinstance(node, Tag):
+            continue
+        parsed = _going_from_printed(node.get_text())
+        if parsed != TrackCondition.UNKNOWN:
+            return parsed
+    heading = "芝" if course_type == CourseType.TURF else "ダート"
+    for head in soup.find_all(["h4", "h5"]):
+        if head.get_text(" ", strip=True) != heading:
+            continue
+        unit = head.find_parent(class_="data_list_unit")
+        content = unit.find(class_="content") if isinstance(unit, Tag) else None
+        printed = content.get_text() if isinstance(content, Tag) else ""
+        if not printed:
+            nxt = head.find_next("p")
+            printed = nxt.get_text() if isinstance(nxt, Tag) else ""
+        parsed = _going_from_printed(printed)
+        if parsed != TrackCondition.UNKNOWN:
+            return parsed
+    return TrackCondition.UNKNOWN
+
+
+def _grass_range(text: str) -> tuple[float, float] | None:
+    """``6から8`` printed in one 芝丈 cell. ``なし`` stays unset."""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*から\s*(\d+(?:\.\d+)?)", text or "")
+    if match is None:
+        return None
+    return float(match.group(1)), float(match.group(2))
+
+
+def _grass_lengths_from_table(
+    soup: BeautifulSoup,
+) -> tuple[tuple[float, float] | None, tuple[float, float] | None] | None:
+    """野芝 and 洋芝 lengths from the 芝 row. Column headers are not values."""
+    for table in soup.find_all("table"):
+        headers = [cell.get_text(" ", strip=True) for cell in table.find_all("th")]
+        if "野芝" not in headers or "洋芝" not in headers:
+            continue
+        header_row = None
+        for row in table.find_all("tr"):
+            labels = [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])]
+            if "野芝" in labels and "洋芝" in labels:
+                header_row = labels
+                break
+        if header_row is None:
+            continue
+        try:
+            native_at = header_row.index("野芝")
+            western_at = header_row.index("洋芝")
+        except ValueError:
+            continue
+        for row in table.find_all("tr"):
+            cells = row.find_all(["th", "td"])
+            if not cells:
+                continue
+            if cells[0].get_text(" ", strip=True) != "芝":
+                continue
+            native = _grass_range(cells[native_at].get_text()) if native_at < len(cells) else None
+            western = (
+                _grass_range(cells[western_at].get_text()) if western_at < len(cells) else None
+            )
+            return native, western
+        return None, None
+    return None
+
+
+def _weekly_value_cells(cells: list[Tag], label: str) -> list[Tag]:
+    """Drop the row label so values line up with the dated columns."""
+    if cells and label in cells[0].get_text():
+        return cells[1:]
+    return cells
 
 
 def _cushion_number(info: TrackInfo) -> float | None:
