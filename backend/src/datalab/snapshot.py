@@ -18,6 +18,7 @@ from backend.datalab.snapshot_schema import (
     REQUIRED_META,
     REQUIRED_TABLES,
     RUN_COLUMNS,
+    SIRE_GOING_COLUMNS,
     SLOP_COLUMNS,
     STAT_COLUMNS,
     V2_META_ALLOW_EMPTY,
@@ -59,6 +60,7 @@ _INTS = frozenset(
         "n3",
         "n_out",
         "starts",
+        "horses",
     }
 )
 _SLOP_CLOCKS = tuple(column for column in SLOP_COLUMNS if column.startswith(("total_", "lap_")))
@@ -278,6 +280,42 @@ class DatalabReader:
         rows = self._fetch("horse_stats", STAT_COLUMNS, kettos)
         grouped: dict[str, list[dict[str, object]]] = {}
         for row in rows:
+            grouped.setdefault(str(row["ketto_toroku_bango"]), []).append(row)
+        return grouped
+
+    def all_horses(self) -> dict[str, dict[str, object]]:
+        """``horses`` の全行。産駒の増分で父・母父の繁殖登録番号を引く。"""
+        chosen = self._select("horses", HORSE_COLUMNS)
+        rows = self._conn.execute(f"SELECT {', '.join(chosen)} FROM horses").fetchall()
+        return {str(row["ketto_toroku_bango"]): _row_dict(row, HORSE_COLUMNS) for row in rows}
+
+    def sire_going_rows(self) -> list[dict[str, object]]:
+        """``sire_going`` の全行。表が空なら空リスト。"""
+        chosen = self._select("sire_going", SIRE_GOING_COLUMNS)
+        if not chosen:
+            return []
+        rows = self._conn.execute(f"SELECT {', '.join(chosen)} FROM sire_going").fetchall()
+        return [_row_dict(row, SIRE_GOING_COLUMNS) for row in rows]
+
+    def confirmed_runs(
+        self,
+        kettos: list[str],
+        *,
+        before: date,
+        on_or_before: date,
+    ) -> dict[str, list[dict[str, object]]]:
+        """``before`` より前、``on_or_before`` 以前、確定の ``data_kubun``。20走の上限は付けない。"""
+        rows = self._fetch(
+            "runs",
+            RUN_COLUMNS,
+            kettos,
+            "AND race_date < ? AND race_date <= ? ORDER BY race_date DESC",
+            (before.isoformat(), on_or_before.isoformat()),
+        )
+        grouped: dict[str, list[dict[str, object]]] = {ketto: [] for ketto in kettos}
+        for row in rows:
+            if not is_confirmed_data_kubun(row.get("data_kubun")):
+                continue
             grouped.setdefault(str(row["ketto_toroku_bango"]), []).append(row)
         return grouped
 

@@ -1447,7 +1447,7 @@ def _apply_wait_policy(args: Any) -> None:
 
 
 def cmd_collect(args: Any) -> None:
-    """開催の出馬表・馬・オッズ・馬場・調教を、ローカルの JSON に出す。"""
+    """開催の出馬表・馬・産駒道悪・オッズ・馬場・調教を、ローカルの JSON に出す。"""
     from backend.services.collection_service import collect_meeting
     from backend.services.track_info_service import TrackInfoService
     from backend.utils.http_client import HTTPClient
@@ -1459,9 +1459,7 @@ def cmd_collect(args: Any) -> None:
 
         def list_races(self, on: date, venue: str) -> list[str]:
             return [
-                race.race_id
-                for race in self.races.get_races_for_date(on)
-                if race.venue == venue
+                race.race_id for race in self.races.get_races_for_date(on) if race.venue == venue
             ]
 
         def card(self, race_id: str):
@@ -2224,7 +2222,7 @@ def main():
 
     collect_parser = subparsers.add_parser(
         "collect",
-        help="開催の出馬表・馬・オッズ・馬場・調教を集める。Drive には書かない",
+        help="開催の出馬表・馬・産駒道悪・オッズ・馬場・調教を集める。Drive には書かない",
     )
     collect_parser.add_argument("--date", dest="on", type=date.fromisoformat, required=True)
     collect_parser.add_argument("--venue", required=True)

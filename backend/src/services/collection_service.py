@@ -8,6 +8,7 @@ from typing import Protocol
 from backend.datalab.horse_repo import HorseRepository
 from backend.datalab.ids import normalize_registration
 from backend.datalab.post_d import PostDStore
+from backend.datalab.progeny_going_store import ProgenyGoingStore, assemble_progeny_going
 from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
 from backend.datalab.status import DatalabStatus, datalab_status
 from backend.datalab.workouts import assemble_horse_training, workout_coverage
@@ -70,6 +71,7 @@ def collect_meeting(
     )
     ids = list(race_ids) if race_ids is not None else _race_ids(source, on, venue)
     post = None
+    going_store = None
     exit_code = 0
     races: list[CollectedRace] = []
     sources: list[str] = []
@@ -77,6 +79,7 @@ def collect_meeting(
     try:
         if reader is not None:
             post = PostDStore(post_d_path)
+            going_store = ProgenyGoingStore()
         for race_id in ids:
             race, code, race_sources, skip = _one_race(
                 race_id,
@@ -84,6 +87,7 @@ def collect_meeting(
                 venue=venue,
                 reader=reader,
                 post=post,
+                going_store=going_store,
                 status=status,
                 source=source,
                 proof=proof,
@@ -98,12 +102,19 @@ def collect_meeting(
             if skip:
                 skipped.append(race_id)
     finally:
+        if going_store is not None:
+            going_store.close()
         if post is not None:
             post.close()
         if reader is not None:
             reader.close()
     if any(_egress_denied(item.reason) for race in races for item in race.items):
         warnings.append("未接続のため未取得")
+    for race in races:
+        going = next((item for item in race.items if item.name == "sire_going"), None)
+        if going is not None and going.status != "ok" and going.reason:
+            if going.reason not in warnings:
+                warnings.append(going.reason)
     report = CollectionReport(
         datalab_status=status,
         freshness=DataFreshness(
@@ -127,6 +138,7 @@ def _one_race(
     venue: str,
     reader,
     post: PostDStore | None,
+    going_store: ProgenyGoingStore | None,
     status: DatalabStatus,
     source: MeetingSource,
     proof: EgressProof | None,
@@ -150,6 +162,10 @@ def _one_race(
     exit_code = _merge_exit(exit_code, horse_code)
     if horse_item.source:
         seen.append(horse_item.source)
+    going_item = _sire_going(horses, reader, post, going_store, on)
+    items.append(going_item)
+    if going_item.source and going_item.source not in seen:
+        seen.append(going_item.source)
     odds_item, odds_code = _value_item(source.odds, race_id, "odds", "jra")
     items.append(odds_item)
     exit_code = _merge_exit(exit_code, odds_code)
@@ -212,6 +228,31 @@ def _horses(card: RaceCard | None, reader, post, on: date):
     except GATE_EXCEPTIONS as exc:
         item, code = _from_gate("horses", exc, "datalab")
         return [], item, code
+
+
+def _sire_going(horses, reader, post, going_store, on: date) -> ItemStatus:
+    """父・母父の産駒道悪。スナップショットと蓄積だけを見る。公式ページは開かない。"""
+    bundle = assemble_progeny_going(
+        reader=reader,
+        post=post,
+        knowledge=on,
+        horse_ids=[horse.horse_id for horse in horses],
+        store=going_store,
+    )
+    for horse in horses:
+        piece = bundle.by_horse.get(horse.horse_id)
+        if piece is None:
+            horse.progeny_going_warning = bundle.warning
+            continue
+        horse.sire_going = piece.sire_going
+        horse.damsire_going = piece.damsire_going
+        horse.progeny_going_warning = piece.warning or bundle.warning
+    return ItemStatus(
+        name="sire_going",
+        status=bundle.status,
+        reason=bundle.reason,
+        source=bundle.source,
+    )
 
 
 def _training(card, horses, *, reader, on, proof, fetch, now, race_id):

@@ -30,7 +30,7 @@ PR-7 の書き出しと、読み取りが共有する契約。実体は SQLite 1
 - `data_kubun` 列は書く。確定の値の行だけ読む。NULL・空も読まない。開催日が `db_as_of` より後の行も捨てる。PR-7 の書き出しも、確定の `data_kubun` の行だけをスナップショットに入れる。NULL・空・空白だけの行は入れない。
 - ETL の途中で書き出したときのために、`jra_etl_status` の生の値をメタに残す。取り込み中かどうかの判定には使わない（読み取り側はスナップショットを静的なファイルとして開く）。
 - `provisional_digest` は `backend.datalab.provisional.provisional_digest()` の値。`provisional_unconfirmed` は未確定 ID をカンマ区切り。
-- `sire_going` は表だけ作る。中身の集計は PR-5。この PR は表があることだけを確認する。
+- `sire_going` の集計は PR-5。収集は表を読み、空でも公式ページへは取りに行かない。
 
 ## meta
 
@@ -121,7 +121,11 @@ PR-7 の書き出しと、読み取りが共有する契約。実体は SQLite 1
 
 ## sire_going
 
-主キー `(sire_no, role, surface, going)`。`role` は `sire` または `damsire`。`horses` はその区分で 1 走以上した産駒の頭数。`as_of` は `db_as_of`。`source` は書き出しが付けた文字列。PR-3 は行を集計しない。
+主キー `(sire_no, role, surface, going)`。`role` は `sire` または `damsire`。`horses` はその区分で 1 走以上した産駒の頭数。`as_of` は `db_as_of`。`source` は書き出しが付けた文字列。
+
+集計は SE+RA+UM。父は `ketto1_hanshoku_toroku_bango`、母父は `ketto5_hanshoku_toroku_bango`。同名でも繁殖登録番号で分ける。対象は JRA 中央（場コード 01〜10）の平地。芝（`track_code` 10〜22）は `shiba_babajotai_code`、ダート（23〜29）は `dirt_babajotai_code`。3=重・4=不良だけ。良・稍重・障害 51〜59・地方・海外は入れない。RA と SE の `data_kubun` は `'7'` だけ。`'1'` `'2'` `'A'` NULL 空は入れない。取消・除外は `starts` に入れない。中止・失格は着外。
+
+収集はスナップショットの `sire_going` を底にする。対象日が `results_as_of` より後のときだけその底を使い、`results_as_of` より後かつ対象日より前の蓄積確定結果を父・母父ごとに足す。底だけの `source` は `datalab_jra_all_progeny`、増分を足したら `datalab_jra_all_progeny+official_after`。`as_of` と `scope_note` を残す。対象日が `results_as_of` 以前なら底は先読みになるので使わず、理由 `sire_going_lookahead`。表が空なら `sire_going_empty`。スナップショットが無ければ `datalab_unavailable`。どれも JRA 公式の競走馬ページは開かない。
 
 ## 読み取り側の結合（参考）
 

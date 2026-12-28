@@ -1204,7 +1204,7 @@ HTTP の日付が読めないとき、範囲が逆のとき、`--by` や帯や `
 
 `python -m backend.cli collect --date YYYY-MM-DD --venue 中京 [--race-id ID] [--snapshot PATH] [--as-of YYYY-MM-DD] [--out FILE]`
 
-開催（日付 × 競馬場）の、その日の出走馬だけを出す。項目は出馬表、馬情報、オッズ、馬場、調教。確定結果・払戻・CSV は出さない。`--out` はローカルのファイルで、Drive には書かない。`--as-of` は馬の近走と調教を見る日。省略すると `--date`。
+開催（日付 × 競馬場）の、その日の出走馬だけを出す。項目は出馬表、馬情報、産駒の道悪、オッズ、馬場、調教。確定結果・払戻・CSV は出さない。`--out` はローカルのファイルで、Drive には書かない。`--as-of` は馬の近走・調教・産駒道悪を見る日。省略すると `--date`。産駒道悪はスナップショットの `sire_going` と、`results_as_of` より後の蓄積確定結果だけを使い、追加の HTTP はしない。表が空、スナップショットが無い、`--as-of` が `results_as_of` 以前のときは公式ページへ取りに行かず、`sire_going_empty` / `datalab_unavailable` / `sire_going_lookahead` を残して他の項目を続ける。
 
 最初に `datalab_status`（`results_as_of`、`entries_as_of`、`days_behind`、ETL、`workouts_slop_as_of`、`workouts_wood_as_of`、`workouts_through`）。差が開いていても `stale` にはしない。`gap_dates` はスナップショット v2 の `meeting_days` があるときだけ。v1 は `gap_dates` が null で、warning `meeting_calendar_unavailable`。開催日を曜日から推測しない。
 
