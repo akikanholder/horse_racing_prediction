@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -291,16 +292,25 @@ def export_annual_csv(
     uri = sqlite_uri(source, immutable=False)
     if "immutable" in uri:
         raise AnnualCsvError("immutable=1 は使いません")
-    conn = connect_jvdata(
-        source,
-        allow_path_override=override or is_fixed_db_path(source),
-        allow_immutable=False,
-    )
+    try:
+        conn = connect_jvdata(
+            source,
+            allow_path_override=override or is_fixed_db_path(source),
+            allow_immutable=False,
+        )
+    except sqlite3.Error as exc:
+        raise AnnualCsvError(f"DB を読み取り専用で開けません: {exc}") from exc
     try:
         query_only = conn.execute("PRAGMA query_only").fetchone()
         if query_only is None or int(query_only[0]) != 1:
             raise AnnualCsvError("query_only が有効ではありません")
-        results_as_of, _entries = result_boundaries(conn)
+        _require_jvdata_schema(conn)
+        try:
+            results_as_of, _entries = result_boundaries(conn)
+        except sqlite3.Error as exc:
+            raise AnnualCsvError(
+                "jvdata 形式の DB ではありません。race_shosai を読めません"
+            ) from exc
         stamp = (now or datetime.now(TOKYO)).astimezone(TOKYO)
         created = stamp.isoformat(timespec="seconds")
         reports: list[YearExport] = []
@@ -337,7 +347,7 @@ def _export_one_year(
     created_at_jst: str,
 ) -> YearExport:
     year_dir = out_root / str(year)
-    year_dir.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
     as_of = "" if results_as_of is None else results_as_of.isoformat()
     warnings: list[str] = []
     races = _race_rows(conn, year, as_of)
@@ -353,13 +363,12 @@ def _export_one_year(
         (f"payouts_{year}{suffix}", PAYOUT_COLUMNS, payouts),
         (f"odds_win_place_{year}{suffix}", ODDS_COLUMNS, odds),
     )
+    staging = Path(tempfile.mkdtemp(prefix=f".{year}.staging.", dir=out_root))
     records: list[FileRecord] = []
-    written: list[Path] = []
     try:
         for name, columns, rows in planned:
-            path = year_dir / name
+            path = staging / name
             _atomic_write_csv(path, columns, rows, gzip_output=gzip_output, bom=bom)
-            written.append(path)
             records.append(_file_record(path, rows=len(rows), compressed=gzip_output))
         manifest = {
             "schema_version": ANALYTICS_CSV_SCHEMA_VERSION,
@@ -386,17 +395,18 @@ def _export_one_year(
                 item.split(":", 1)[1] for item in warnings if item.startswith("missing_table:")
             ],
         }
-        manifest_path = year_dir / "manifest.json"
         _atomic_write_bytes(
-            manifest_path,
+            staging / "manifest.json",
             (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         )
-        written.append(manifest_path)
+        _replace_year_dir(staging, year_dir)
     except Exception:
-        for path in written:
-            if path.exists() and path.name.endswith(".tmp"):
-                path.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
         raise
+    records = [
+        _file_record(year_dir / item.name, rows=item.rows, compressed=item.compressed)
+        for item in records
+    ]
     return YearExport(
         year=year,
         out_dir=year_dir,
@@ -405,6 +415,33 @@ def _export_one_year(
         results_as_of=results_as_of,
         created_at_jst=created_at_jst,
     )
+
+
+def _replace_year_dir(staging: Path, year_dir: Path) -> None:
+    """ステージングを年ディレクトリへ差し替える。失敗時は既存を戻す。"""
+    backup = year_dir.with_name(f".{year_dir.name}.bak")
+    if backup.exists():
+        shutil.rmtree(backup)
+    moved_old = False
+    try:
+        if year_dir.exists():
+            os.replace(year_dir, backup)
+            moved_old = True
+        os.replace(staging, year_dir)
+    except Exception:
+        if moved_old and backup.exists() and not year_dir.exists():
+            os.replace(backup, year_dir)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup)
+
+
+def _require_jvdata_schema(conn: sqlite3.Connection) -> None:
+    """``race_shosai`` が無いスナップショット等は、ここで止める。"""
+    if not _columns(conn, "race_shosai"):
+        raise AnnualCsvError("race_shosai がありません。jvdata 形式の DB を指定してください")
+    if not _columns(conn, "umagoto_race_joho"):
+        raise AnnualCsvError("umagoto_race_joho がありません。jvdata 形式の DB を指定してください")
 
 
 def _file_record(path: Path, *, rows: int, compressed: bool) -> FileRecord:
@@ -505,6 +542,22 @@ def _year_of(row: Mapping[str, object]) -> int | None:
     if len(code) >= 4 and code[:4].isdigit():
         return int(code[:4])
     return None
+
+
+def _venue_is_jra(code: object, race_code: object = None) -> bool:
+    """中央の場コード 01〜10。地方・海外は入れない。"""
+    text = strip_fullwidth(code)
+    if text:
+        return text in VENUE_CODES
+    parsed = strip_fullwidth(race_code)
+    return len(parsed) >= 10 and parsed[8:10] in VENUE_CODES
+
+
+def _on_or_before_as_of(raced: date | None, as_of: str) -> bool:
+    """境界日 ``results_as_of`` 以前だけ残す。日付が取れない行は入れない。"""
+    if not as_of or raced is None:
+        return False
+    return raced.isoformat() <= as_of
 
 
 def _race_date(row: Mapping[str, object]) -> date | None:
@@ -629,6 +682,10 @@ def _race_rows(conn: sqlite3.Connection, year: int, as_of: str) -> list[dict[str
             continue
         if _year_of(raw) != year:
             continue
+        if not _venue_is_jra(raw.get("keibajo_code"), raw.get("race_code")):
+            continue
+        if not _on_or_before_as_of(_race_date(raw), as_of):
+            continue
         found.append(_race_csv_row(raw, as_of))
     found.sort(key=lambda item: str(item.get("race_code") or ""))
     return found
@@ -752,8 +809,13 @@ def _run_rows(conn: sqlite3.Connection, year: int, as_of: str) -> list[dict[str,
     joins = "FROM umagoto_race_joho AS se"
     if ra_cols:
         joins += " LEFT JOIN race_shosai AS ra ON ra.race_code = se.race_code"
-    if um_cols:
-        joins += " LEFT JOIN kyosoba_master2 AS um ON um.ketto_toroku_bango = se.ketto_toroku_bango"
+    if um_cols and "ketto_toroku_bango" in um_cols:
+        um_inner = ", ".join(_select_existing(um_cols, um_wanted))
+        joins += (
+            " LEFT JOIN ("
+            f"SELECT {um_inner} FROM kyosoba_master2 GROUP BY ketto_toroku_bango"
+            ") AS um ON um.ketto_toroku_bango = se.ketto_toroku_bango"
+        )
     sql = f"SELECT {', '.join([*se_select, *ra_select, *um_select])} {joins}"
     found: list[dict[str, object]] = []
     for raw in _fetch_dicts(conn, sql):
@@ -768,7 +830,26 @@ def _run_rows(conn: sqlite3.Connection, year: int, as_of: str) -> list[dict[str,
         if ra_cols and raw.get("ra_data_kubun") is not None:
             if not is_confirmed_data_kubun(raw.get("ra_data_kubun")):
                 continue
+        if not _venue_is_jra(raw.get("ra_keibajo_code"), raw.get("se_race_code")):
+            continue
+        raced = _race_date(
+            {
+                "race_code": raw.get("se_race_code"),
+                "kaisai_nen": raw.get("ra_kaisai_nen") or raw.get("se_kaisai_nen"),
+                "kaisai_gappi": raw.get("ra_kaisai_gappi"),
+            }
+        )
+        if not _on_or_before_as_of(raced, as_of):
+            continue
         found.append(_run_csv_row(raw, as_of))
+    deduped: dict[tuple[str, int], dict[str, object]] = {}
+    for row in found:
+        key = (
+            str(row.get("race_code") or ""),
+            int(row["umaban"]) if isinstance(row.get("umaban"), int) else 0,
+        )
+        deduped.setdefault(key, row)
+    found = list(deduped.values())
     found.sort(
         key=lambda item: (
             str(item.get("race_code") or ""),
@@ -879,6 +960,10 @@ def _payout_rows(
         if not is_payout_data_kubun(raw.get("data_kubun")):
             continue
         if _year_of(raw) != year:
+            continue
+        if not _venue_is_jra(raw.get("keibajo_code"), raw.get("race_code")):
+            continue
+        if not _on_or_before_as_of(_race_date(raw), as_of):
             continue
         found.extend(_expand_payouts(raw, as_of))
     found.sort(
@@ -1049,6 +1134,10 @@ def _odds_rows(
     for race_code, umaban in sorted(keys):
         year_row = {"race_code": race_code, "kaisai_nen": race_code[:4]}
         if _year_of(year_row) != year:
+            continue
+        if not _venue_is_jra(None, race_code):
+            continue
+        if not _on_or_before_as_of(_race_date({"race_code": race_code}), as_of):
             continue
         header = headers.get(race_code, {})
         win = wins.get((race_code, umaban), {})

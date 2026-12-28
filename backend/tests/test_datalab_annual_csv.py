@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.datalab import annual_csv
 from backend.datalab.annual_csv import (
     ODDS_COLUMNS,
     PAYOUT_COLUMNS,
@@ -33,6 +34,7 @@ RACE_2025 = "2025113005050901"
 RACE_JUMP = "2026113005050902"
 RACE_ENTRY = "2026120607040211"
 RACE_ODDS_SKIP = "2026113005050903"
+RACE_NAR = "2026113042050901"
 
 
 def _connect_rw(path: Path) -> sqlite3.Connection:
@@ -842,3 +844,199 @@ def test_cli_export_annual(tmp_path: Path):
     )
     assert refused.returncode != 0
     assert "配下" in refused.stderr or "フォルダ" in refused.stderr
+
+
+def test_excludes_rows_after_results_as_of(tmp_path: Path):
+    db = tmp_path / "db" / "jvdata.db"
+    db.parent.mkdir()
+    build_annual_db(db)
+    conn = _connect_rw(db)
+    try:
+        _payout(conn, RACE_ENTRY, kubun="2")
+        _odds(conn, RACE_ENTRY, kubun="5", win="0156", place_min="0120", place_max="0180")
+        conn.commit()
+    finally:
+        conn.close()
+    out = tmp_path / "out"
+    export_annual_csv(
+        db_path=db, out_dir=out, years=[2026], gzip_output=False, allow_path_override=True
+    )
+    year_dir = out / "2026"
+    races = _read_csv(year_dir / "races_2026.csv")
+    runs = _read_csv(year_dir / "runs_2026.csv")
+    payouts = _read_csv(year_dir / "payouts_2026.csv")
+    odds = _read_csv(year_dir / "odds_win_place_2026.csv")
+    leaked = {RACE_ENTRY}
+    assert leaked.isdisjoint({row["race_code"] for row in races})
+    assert leaked.isdisjoint({row["race_code"] for row in runs})
+    assert leaked.isdisjoint({row["race_code"] for row in payouts})
+    assert leaked.isdisjoint({row["race_code"] for row in odds})
+    manifest = json.loads((year_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["results_as_of"] == "2026-11-30"
+
+
+def test_year_dir_replace_is_atomic_and_drops_old_gzip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = tmp_path / "db" / "jvdata.db"
+    db.parent.mkdir()
+    build_annual_db(db)
+    out = tmp_path / "out"
+    export_annual_csv(
+        db_path=db, out_dir=out, years=[2026], gzip_output=True, allow_path_override=True
+    )
+    year_dir = out / "2026"
+    before = {path.name: path.read_bytes() for path in year_dir.iterdir()}
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(annual_csv, "_atomic_write_csv", boom)
+    with pytest.raises(RuntimeError, match="write failed"):
+        export_annual_csv(
+            db_path=db, out_dir=out, years=[2026], gzip_output=False, allow_path_override=True
+        )
+    after = {path.name: path.read_bytes() for path in year_dir.iterdir()}
+    assert after == before
+    assert "races_2026.csv.gz" in after
+    assert "races_2026.csv" not in after
+
+    monkeypatch.undo()
+    export_annual_csv(
+        db_path=db, out_dir=out, years=[2026], gzip_output=False, allow_path_override=True
+    )
+    names = {path.name for path in year_dir.iterdir()}
+    assert "races_2026.csv" in names
+    assert "runs_2026.csv" in names
+    assert "payouts_2026.csv" in names
+    assert "odds_win_place_2026.csv" in names
+    assert "manifest.json" in names
+    assert not any(name.endswith(".csv.gz") for name in names)
+
+
+def test_duplicate_master_does_not_duplicate_runs(tmp_path: Path):
+    db = tmp_path / "db" / "jvdata.db"
+    db.parent.mkdir()
+    build_annual_db(db)
+    conn = _connect_rw(db)
+    try:
+        _insert(
+            conn,
+            "kyosoba_master2",
+            {
+                "ketto_toroku_bango": H_WIN,
+                "bamei": "重複マスタ",
+                "ketto1_hanshoku_toroku_bango": "0000000001",
+                "ketto1_bamei": "テストサイアー",
+                "ketto2_hanshoku_toroku_bango": "0000000002",
+                "ketto2_bamei": "テストダム",
+                "ketto5_hanshoku_toroku_bango": "0000000005",
+                "ketto5_bamei": "テストダムサイアー",
+            },
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    out = tmp_path / "out"
+    export_annual_csv(
+        db_path=db, out_dir=out, years=[2026], gzip_output=False, allow_path_override=True
+    )
+    runs = _read_csv(out / "2026" / "runs_2026.csv")
+    keys = [(row["race_code"], row["umaban"]) for row in runs]
+    assert len(keys) == len(set(keys))
+    winners = [row for row in runs if row["race_code"] == RACE_2026 and row["umaban"] == "1"]
+    assert len(winners) == 1
+
+
+def test_excludes_non_jra_venues(tmp_path: Path):
+    db = tmp_path / "db" / "jvdata.db"
+    db.parent.mkdir()
+    build_annual_db(db)
+    conn = _connect_rw(db)
+    try:
+        _race(
+            conn,
+            RACE_NAR,
+            year="2026",
+            gappi="1130",
+            kubun="7",
+            name="地方レース",
+            track="23",
+            shiba="0",
+            dirt="1",
+            venue="42",
+            kohan_4f="450",
+        )
+        _runner(
+            conn,
+            RACE_NAR,
+            "01",
+            H_WIN,
+            kubun="7",
+            name="地方の馬",
+            odds="0200",
+            weight="550",
+            body="470",
+            last3f="340",
+            finish="01",
+            time="1500",
+            margin="000",
+        )
+        _payout(conn, RACE_NAR, kubun="2")
+        _odds(conn, RACE_NAR, kubun="5", win="0200", place_min="0120", place_max="0160")
+        conn.commit()
+    finally:
+        conn.close()
+    out = tmp_path / "out"
+    export_annual_csv(
+        db_path=db, out_dir=out, years=[2026], gzip_output=False, allow_path_override=True
+    )
+    year_dir = out / "2026"
+    for name in (
+        "races_2026.csv",
+        "runs_2026.csv",
+        "payouts_2026.csv",
+        "odds_win_place_2026.csv",
+    ):
+        rows = _read_csv(year_dir / name)
+        assert all(row["race_code"] != RACE_NAR for row in rows)
+
+
+def test_snapshot_db_raises_annual_csv_error(tmp_path: Path):
+    db = tmp_path / "db" / "snapshot.sqlite"
+    db.parent.mkdir()
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE runs (race_code TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AnnualCsvError, match="race_shosai"):
+        export_annual_csv(
+            db_path=db,
+            out_dir=tmp_path / "out",
+            years=[2026],
+            allow_path_override=True,
+        )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "backend.cli",
+            "datalab",
+            "export-annual",
+            "--year",
+            "2026",
+            "--out-dir",
+            str(tmp_path / "cli-out"),
+            "--db",
+            str(db),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert "race_shosai" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "Traceback" not in completed.stdout
