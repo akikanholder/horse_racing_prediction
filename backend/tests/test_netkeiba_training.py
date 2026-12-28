@@ -165,6 +165,44 @@ def test_blocked_page_detects_captcha_and_challenge_interstitials():
     assert parse_oikiri_html(challenge).reason == "captcha"
 
 
+def _long_refusal(marker: str) -> str:
+    filler = "この案内は通常の説明文として十分な長さを持たせています。" * 4
+    return (
+        "<html><head><title>お知らせ</title></head><body>"
+        f"<p>{filler}</p><p>{marker}</p>"
+        "<p>詳細は時間をおいてから再度お試しください。担当窓口までご連絡ください。</p>"
+        "</body></html>"
+    )
+
+
+def test_long_http200_refusal_without_title_or_table_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    pages = {
+        "access_denied": _long_refusal("Access Denied"),
+        "captcha": _long_refusal("captcha"),
+        "robot": _long_refusal("ロボットではありません"),
+        "traffic": _long_refusal("unusual traffic"),
+        "denied_ja": _long_refusal("アクセスが拒否されました"),
+        "recaptcha": (
+            "<html><head><title>お知らせ</title></head><body>"
+            "<p>" + ("確認のための説明文です。" * 8) + "</p>"
+            '<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>'
+            "</body></html>"
+        ),
+    }
+    for html in pages.values():
+        assert "OikiriAll" not in html
+        assert is_blocked_page(html) is True
+        parsed = parse_oikiri_html(html)
+        assert parsed.status == "stopped"
+        assert parsed.reason == "captcha"
+        fetch = _Fetch(html=html)
+        fetched = _call(fetch)
+        assert fetched.status == "stopped"
+        assert fetched.reason == "captcha"
+        assert len(_oikiri_urls(fetch)) == 1
+
+
 def test_url_is_only_the_oikiri_page_and_other_paths_are_refused():
     url = oikiri_url(RACE, kai=4, day_number=2)
     assert url == "https://race.netkeiba.com/race/oikiri.html?race_id=202607040211&type=1"

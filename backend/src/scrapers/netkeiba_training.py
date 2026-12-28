@@ -115,8 +115,10 @@ _SHORT_BLOCK_MARKERS = (
 def is_blocked_page(html: str) -> bool:
     """ブロックページ。題名・見出し・チャレンジ用の印を見る。
 
-    レース名、馬名、記事本文、通常ページのスクリプトに ``captcha`` や
-    ``challenge`` が含まれるだけでは止めない。大文字小文字は区別しない。
+    通常の調教表があるページでは、馬名、コメント、通常スクリプトの
+    ``captcha`` や ``challenge`` だけでは止めない。調教表が無いページは、
+    題名・見出しに印が無く本文が 80 文字を超えていても、拒否・captcha・
+    reCAPTCHA の印があれば止める。大文字小文字は区別しない。
     """
     soup = BeautifulSoup(html or "", "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title is not None else ""
@@ -131,10 +133,24 @@ def is_blocked_page(html: str) -> bool:
         return reason == "challenge"
     if reason in {"captcha", "challenge", "http_403"}:
         return True
+    if _has_recaptcha(soup):
+        return True
     for script in soup.find_all("script"):
         script.decompose()
     text = soup.get_text(" ", strip=True)
-    return len(text) <= 80 and _short_block_label(text)
+    return _short_block_label(text)
+
+
+def _has_recaptcha(soup: BeautifulSoup) -> bool:
+    if soup.select_one(".g-recaptcha, #g-recaptcha, iframe[src*='recaptcha']") is not None:
+        return True
+    for iframe in soup.find_all("iframe"):
+        blob = " ".join(
+            str(iframe.get(attr) or "") for attr in ("src", "title", "name", "id", "class")
+        ).casefold()
+        if "recaptcha" in blob:
+            return True
+    return False
 
 
 def _short_block_label(label: str) -> bool:
