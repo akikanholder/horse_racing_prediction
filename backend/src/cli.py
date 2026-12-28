@@ -372,9 +372,62 @@ def cmd_datalab(args):
     if getattr(args, "datalab_command", None):
         return
     print(
-        "使い方: python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]"
+        "使い方: python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]\n"
+        "        python -m backend.cli datalab backfill --until YYYY-MM-DD [--max-days N] [--snapshot PATH] [--as-of YYYY-MM-DD] [--json]"
     )
     sys.exit(1)
+
+
+def cmd_datalab_backfill(args):
+    """境界日より後の確定結果を、日数上限つきで蓄積する。ゲート例外は止める。"""
+    from backend.scrapers.jra_gate import GATE_EXCEPTIONS
+    from backend.scrapers.jra_results import JRAResultScraper
+    from backend.services.result_backfill import backfill_settled_results
+    from backend.utils.host_policy import CapExceeded, HostCooldown, HostStopped
+
+    official = JRAResultScraper()
+    try:
+        report = backfill_settled_results(
+            until=args.until,
+            max_days=args.max_days,
+            snapshot_path=args.snapshot,
+            as_of=args.as_of,
+            official=official,
+        )
+    except GATE_EXCEPTIONS as exc:
+        print(str(exc), file=sys.stderr)
+        if isinstance(exc, HostCooldown):
+            raise SystemExit(3) from exc
+        if isinstance(exc, (HostStopped, CapExceeded)):
+            raise SystemExit(1) from exc
+        raise SystemExit(1) from exc
+    finally:
+        official.close()
+    if args.json:
+        print_json(
+            {
+                "results_as_of": None
+                if report.results_as_of is None
+                else report.results_as_of.isoformat(),
+                "until": report.until.isoformat(),
+                "max_days": report.max_days,
+                "fetched_days": [day.isoformat() for day in report.fetched_days],
+                "skipped_days": [day.isoformat() for day in report.skipped_days],
+                "remaining_days": [day.isoformat() for day in report.remaining_days],
+                "fetched_races": report.fetched_races,
+                "skipped_races": report.skipped_races,
+                "http_calls": report.http_calls,
+                "warning": report.warning,
+                "stopped": report.stopped,
+            }
+        )
+        return
+    print(f"results_as_of: {report.results_as_of}")
+    print(f"fetched_days: {', '.join(day.isoformat() for day in report.fetched_days) or '-'}")
+    print(f"skipped_days: {', '.join(day.isoformat() for day in report.skipped_days) or '-'}")
+    print(f"remaining_days: {', '.join(day.isoformat() for day in report.remaining_days) or '-'}")
+    if report.warning:
+        print(f"warning: {report.warning}")
 
 
 def cmd_datalab_status(args):
@@ -922,10 +975,37 @@ def cmd_result(args):
         kwargs["expect_date"] = meeting
     if venue:
         kwargs["expect_venue"] = venue
-    with _open_service(RaceService, args) as service:
+    with _open_service(lambda: RaceService(snapshot_path=getattr(args, "snapshot", None)), args) as service:
         circuit = getattr(args, "circuit", None)
         if circuit in {"nar", "jra"}:
             kwargs["circuit"] = circuit
+        as_of = getattr(args, "as_of", None)
+        if as_of is not None:
+            from backend.services.settled_lookup import lookup_settled_race
+
+            local = lookup_settled_race(
+                args.race_id,
+                snapshot_path=getattr(args, "snapshot", None),
+                as_of=as_of,
+                official=None,
+                fetch_missing=False,
+            )
+            if local.reason == "as_of lookahead blocked":
+                from backend.models.race import SettledRaceResult
+                from backend.utils.date_utils import tokyo_now
+
+                settled = SettledRaceResult(
+                    race_id=args.race_id,
+                    fetched_at=tokyo_now(),
+                    warning=local.reason,
+                )
+                if args.json:
+                    print_json(settled)
+                    return
+                _print_settled_result(settled)
+                return
+        if getattr(args, "as_of", None) is not None:
+            kwargs["as_of"] = args.as_of
         settled = _stamp_date_warning(
             service.get_settled_race_result(args.race_id, **kwargs), date_note
         )
@@ -1022,7 +1102,9 @@ def cmd_history(args):
     if not args.race_id and not args.date and not args.date_from:
         print("race_id か --date か --from を指定してください")
         sys.exit(1)
-    with _open_service(RaceService, args) as service:
+    with _open_service(
+        lambda: RaceService(snapshot_path=getattr(args, "snapshot", None)), args
+    ) as service:
         batch = service.get_historical_races(
             race_id=args.race_id,
             on_date=_cli_date(args.date),
@@ -1033,6 +1115,7 @@ def cmd_history(args):
             priority_venues=args.priority_venues,
             delay_seconds=args.delay,
             resume_from=args.resume_from,
+            as_of=getattr(args, "as_of", None),
         )
         if args.export:
             output = Path(args.output) if args.output else _default_history_dir()
@@ -1447,7 +1530,8 @@ def _apply_wait_policy(args: Any) -> None:
 
 
 def cmd_collect(args: Any) -> None:
-    """開催の出馬表・馬・産駒道悪・オッズ・馬場・調教を、ローカルの JSON に出す。"""
+    """開催の出馬表・馬・産駒道悪・オッズ・馬場・調教・確定結果を、ローカルの JSON に出す。"""
+    from backend.scrapers.jra_results import JRAResultScraper
     from backend.services.collection_service import collect_meeting
     from backend.services.track_info_service import TrackInfoService
     from backend.utils.http_client import HTTPClient
@@ -1472,17 +1556,22 @@ def cmd_collect(args: Any) -> None:
             return self.tracks.get_track_info_from_jra(venue, race_date=on)
 
     now = datetime.now(TOKYO)
-    report, code = collect_meeting(
-        args.on,
-        args.venue,
-        race_ids=[args.race_id] if args.race_id else None,
-        snapshot_path=args.snapshot,
-        source=_Live(),
-        proof=None,
-        fetch=HTTPClient(),
-        now=now,
-        as_of=args.as_of,
-    )
+    results = JRAResultScraper()
+    try:
+        report, code = collect_meeting(
+            args.on,
+            args.venue,
+            race_ids=[args.race_id] if args.race_id else None,
+            snapshot_path=args.snapshot,
+            source=_Live(),
+            proof=None,
+            fetch=HTTPClient(),
+            now=now,
+            as_of=args.as_of,
+            results_source=results,
+        )
+    finally:
+        results.close()
     if getattr(args, "proof", None):
         report.warnings.append("egress-proof は取得を許可しません")
     text = report.model_dump_json(indent=2)
@@ -1757,6 +1846,21 @@ def main():
     )
     datalab_status.add_argument("--json", action="store_true", help="JSON形式で出力")
     datalab_status.set_defaults(func=cmd_datalab_status)
+    datalab_backfill = datalab_sub.add_parser(
+        "backfill",
+        help="results_as_of より後の確定結果を日単位で蓄積する。上限内で分割する",
+    )
+    datalab_backfill.add_argument("--until", type=_iso_date, required=True, help="この日まで。含む")
+    datalab_backfill.add_argument(
+        "--max-days",
+        type=int,
+        default=1,
+        help="1回に取りに行く開催日数。既定 1。蓄積済みの日は飛ばす",
+    )
+    datalab_backfill.add_argument("--snapshot", default=None, help="スナップショットのパス")
+    datalab_backfill.add_argument("--as-of", type=_iso_date, default=None, help="この日以降は取らない")
+    datalab_backfill.add_argument("--json", action="store_true", help="JSON形式で出力")
+    datalab_backfill.set_defaults(func=cmd_datalab_backfill)
     datalab_parser.set_defaults(func=cmd_datalab)
 
     courses_parser = subparsers.add_parser("courses", help="コース情報を取得")
@@ -1809,7 +1913,8 @@ def main():
             "確定した1レースの全頭の着順と払戻。マーク×着順の事後ログ用。"
             "取消・除外・中止・失格は rank を null のまま status で区別する。"
             "cli horse の近走成績ではなく、レース前の期待値の入力に混ぜない。"
-            "取得元は JRA の accessS。払戻もこのページが主。南関の race id は未対応。"
+            "results_as_of 以前はスナップショット、以後は蓄積と、無いときだけ JRA の accessS。"
+            "払戻も同じ取得元。南関の race id は未対応。"
             "枠連・枠単・馬単・3連単は表が同じ形ならそのまま載せる。"
         ),
     )
@@ -1834,6 +1939,8 @@ def main():
         help="待ちの上限（秒）。0以上の有限値",
     )
     _add_id_check(result_parser)
+    result_parser.add_argument("--snapshot", default=None, help="スナップショットのパス")
+    result_parser.add_argument("--as-of", type=_iso_date, default=None, help="この日以降の確定結果は見ない")
     result_parser.set_defaults(func=cmd_result)
 
     odds_parser = subparsers.add_parser(
@@ -1963,6 +2070,8 @@ def main():
         help="書き出し先。既定は backend/csv_output/historical",
     )
     history_parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    history_parser.add_argument("--snapshot", default=None, help="スナップショットのパス")
+    history_parser.add_argument("--as-of", type=_iso_date, default=None, help="この日以降の確定結果は見ない")
     history_parser.set_defaults(func=cmd_history)
 
     trends_parser = subparsers.add_parser(

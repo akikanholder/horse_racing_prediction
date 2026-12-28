@@ -90,8 +90,14 @@ class HistoricalService:
         sleeper: Callable[[float], None] = time.sleep,
         headless_render: Literal["auto", "off"] = "auto",
         fetch_mode: Literal["html", "headless", "auto"] = "html",
+        snapshot_path: str | None = None,
+        post_d_path: str | None = None,
+        as_of: date | None = None,
     ):
         del headless_render, fetch_mode
+        self.snapshot_path = snapshot_path
+        self.post_d_path = post_d_path
+        self.as_of = as_of
         self.delay_seconds = delay_seconds
         self._sleeper = sleeper
         self._race_retries = 0
@@ -247,7 +253,7 @@ class HistoricalService:
         day = start
         while day <= end:
             try:
-                listed = self.results.list_races(day)
+                listed = self._list_day(day)
             except Exception as exc:
                 raise_if_gate(exc)
                 if _rate_limited(exc):
@@ -466,7 +472,7 @@ class HistoricalService:
 
     def _one(self, race_id: str, fetched_at: datetime) -> tuple[HistoricalRace, bool]:
         stamped = self._cached_stamp(race_id) or fetched_at
-        settled = self.results.get_settled_race_result(race_id, fetched_at=stamped)
+        settled = self._settled_for_history(race_id, stamped)
         blocked = _is_result_block(settled.warning)
         if blocked:
             final_quotes = None
@@ -532,6 +538,109 @@ class HistoricalService:
             warning=warning,
         ), blocked
 
+    def _list_day(self, day: date) -> list[Race]:
+        """境界日以前はスナップショットの確定レース。以後は蓄積、足りなければ公式。"""
+        from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
+        from backend.models.race import Race
+        from backend.services.settled_lookup import list_local_race_ids, snapshot_results_as_of
+
+        results_as_of = snapshot_results_as_of(self.snapshot_path)
+        if self.as_of is not None and day >= self.as_of:
+            return []
+        if results_as_of is not None and day <= results_as_of:
+            try:
+                reader = open_snapshot(self.snapshot_path)
+            except DatalabUnavailable:
+                return []
+            try:
+                from backend.datalab.results import read_snapshot_races
+
+                races = []
+                for item in read_snapshot_races(reader, as_of=self.as_of, on=day):
+                    first = item.runs[0] if item.runs else {}
+                    races.append(
+                        Race(
+                            race_id=item.race_id,
+                            race_name=str(first.get("race_name") or item.race_id),
+                            race_number=item.race_no or 1,
+                            race_date=item.race_date,
+                            venue=item.venue or "",
+                            venue_code=item.venue_code,
+                            track_type=first.get("track_type")
+                            if isinstance(first.get("track_type"), str)
+                            else None,
+                        )
+                    )
+                return races
+            finally:
+                reader.close()
+        ids, _source, _as_of = list_local_race_ids(
+            day,
+            snapshot_path=self.snapshot_path,
+            post_d_path=self.post_d_path,
+            as_of=self.as_of,
+        )
+        if ids and results_as_of is not None and day > results_as_of:
+            from backend.datalab.post_d import PostDStore
+
+            store = PostDStore(self.post_d_path)
+            try:
+                if store.day_complete(day):
+                    races = []
+                    for settled in store.settled_on(day):
+                        parsed_no = int(settled.race_id[-2:]) if settled.race_id[-2:].isdigit() else 0
+                        races.append(
+                            Race(
+                                race_id=settled.race_id,
+                                race_name=settled.race_name or settled.race_id,
+                                race_number=parsed_no,
+                                race_date=settled.race_date or day,
+                                venue=settled.venue or "",
+                                track_type=settled.track_type,
+                            )
+                        )
+                    return races
+            finally:
+                store.close()
+        return self.results.list_races(day)
+
+    def _settled_for_history(self, race_id: str, stamped: datetime) -> SettledRaceResult:
+        from backend.services.settled_lookup import lookup_settled_race
+
+        outcome = lookup_settled_race(
+            race_id,
+            snapshot_path=self.snapshot_path,
+            post_d_path=self.post_d_path,
+            as_of=self.as_of,
+            official=None,
+            fetch_missing=False,
+            now=stamped,
+        )
+        if outcome.result is not None:
+            return outcome.result
+        if outcome.reason in {"snapshot race missing", "as_of lookahead blocked"}:
+            return SettledRaceResult(
+                race_id=race_id,
+                fetched_at=stamped,
+                source=outcome.source,
+                warning=outcome.reason,
+            )
+        settled = self.results.get_settled_race_result(race_id, fetched_at=stamped)
+        if settled.result_phase == "confirmed" and settled.complete:
+            from backend.datalab.post_d import PostDStore
+
+            try:
+                store = PostDStore(self.post_d_path)
+                try:
+                    store.record_settled(settled, None)
+                finally:
+                    store.close()
+            except Exception as exc:
+                from backend.scrapers.jra_gate import raise_if_gate
+
+                raise_if_gate(exc)
+        return settled
+
     def _result_cached(self, race_id: str) -> bool:
         """True when a final result page is already on disk.
 
@@ -549,6 +658,11 @@ class HistoricalService:
             return None, None, None, FINAL_ODDS_NOT_CONFIRMED, False
         if settled.warning and HISTORY_BEYOND_MENU in settled.warning:
             return None, None, None, FINAL_ODDS_UNAVAILABLE, False
+        if settled.source in {"datalab", "post_d"}:
+            quotes = _quotes_from_finishers(race_id, settled)
+            if quotes:
+                return quotes, None, settled.source, None, True
+            return None, None, None, "final odds were not on the page", False
         snapshot = self.odds.get_race_odds(
             race_id,
             ["win", "place", "wide", "umaren", "sanrenpuku"],
@@ -563,6 +677,27 @@ class HistoricalService:
         if self.http is None:
             return None
         return self.http.cached_fetched_at("GET", RESULT_URL, {"race_id": race_id})
+
+
+def _quotes_from_finishers(race_id: str, settled: SettledRaceResult) -> list[OddsQuote]:
+    quotes: list[OddsQuote] = []
+    source = settled.source if settled.source in {"datalab", "post_d"} else "datalab"
+    for row in settled.results:
+        if row.horse_number is None or row.odds is None or row.odds <= 0:
+            continue
+        quotes.append(
+            OddsQuote(
+                race_id=race_id,
+                bet_type="win",
+                combination=str(row.horse_number),
+                odds=row.odds,
+                source=source,  # type: ignore[arg-type]
+                kind="live",
+                fetched_at=settled.fetched_at,
+                popularity=row.popularity,
+            )
+        )
+    return quotes
 
 
 def _failed_race(race_id: str, fetched_at: datetime, warning: str) -> HistoricalRace:

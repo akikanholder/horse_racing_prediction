@@ -22,6 +22,7 @@ from backend.models.collection import (
 from backend.models.race import RaceCard, horse_track_bias
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, gate_reason, raise_if_gate
 from backend.scrapers.netkeiba_training import Fetch, TrainingFetch, fetch_oikiri
+from backend.services.settled_lookup import lookup_settled_race
 from backend.utils.egress import EgressProof
 from backend.utils.host_policy import CapExceeded, HostCooldown
 
@@ -52,6 +53,7 @@ def collect_meeting(
     proof: EgressProof | None = None,
     fetch: Fetch | None = None,
     now: datetime | None = None,
+    results_source: object | None = None,
 ) -> tuple[CollectionReport, int]:
     """項目は出馬表、馬、オッズ、馬場、調教。終了コードは JRA のゲートだけを見る。"""
     clock = now or datetime.now().astimezone()
@@ -93,6 +95,9 @@ def collect_meeting(
                 proof=proof,
                 fetch=fetch,
                 now=clock,
+                snapshot_path=snapshot_path,
+                post_d_path=post_d_path,
+                results_source=results_source,
             )
             races.append(race)
             exit_code = _merge_exit(exit_code, code)
@@ -144,6 +149,9 @@ def _one_race(
     proof: EgressProof | None,
     fetch: Fetch | None,
     now: datetime,
+    snapshot_path: str | None = None,
+    post_d_path: str | None = None,
+    results_source: object | None = None,
 ) -> tuple[CollectedRace, int, list[str], bool]:
     del status
     items: list[ItemStatus] = []
@@ -195,8 +203,90 @@ def _one_race(
             matched.basic = matched.basic.model_copy(update={"training": training})
         if matched is not None:
             matched.training = training
+    result_item, settled, result_source, results_as_of, result_code = _results(
+        race_id,
+        on=on,
+        snapshot_path=snapshot_path,
+        post_d_path=post_d_path,
+        results_source=results_source,
+        now=now,
+    )
+    items.append(result_item)
+    exit_code = _merge_exit(exit_code, result_code)
+    if result_item.source and result_item.source not in seen:
+        seen.append(result_item.source)
     skip = odds_item.status != "ok"
-    return CollectedRace(race_id=race_id, items=items, horses=horses), exit_code, seen, skip
+    return (
+        CollectedRace(
+            race_id=race_id,
+            items=items,
+            horses=horses,
+            settled=settled,
+            results_as_of=results_as_of,
+            result_source=result_source,
+        ),
+        exit_code,
+        seen,
+        skip,
+    )
+
+
+def _results(
+    race_id: str,
+    *,
+    on: date,
+    snapshot_path: str | None,
+    post_d_path: str | None,
+    results_source: object | None,
+    now: datetime,
+) -> tuple[ItemStatus, object, str | None, date | None, int]:
+    """確定結果。境界日以前は HTTP 0。スナップショットが無くても他項目は止めない。"""
+    try:
+        outcome = lookup_settled_race(
+            race_id,
+            snapshot_path=snapshot_path,
+            post_d_path=post_d_path,
+            as_of=on,
+            official=results_source,  # type: ignore[arg-type]
+            fetch_missing=results_source is not None,
+            now=now,
+        )
+    except GATE_EXCEPTIONS as exc:
+        item, code = _from_gate("results", exc, "jra")
+        return item, None, None, None, code
+    except Exception as exc:
+        raise_if_gate(exc)
+        return (
+            ItemStatus(name="results", status="missing", reason=str(exc), source=None),
+            None,
+            None,
+            None,
+            0,
+        )
+    if outcome.result is not None and outcome.result.results:
+        status = "partial" if outcome.source == "datalab" and not outcome.result.payouts else "ok"
+        return (
+            ItemStatus(
+                name="results",
+                status=status,
+                reason=outcome.result.warning,
+                source=outcome.source,
+            ),
+            outcome.result,
+            outcome.source,
+            outcome.results_as_of,
+            0,
+        )
+    status = "datalab_unavailable" if outcome.reason == "datalab_unavailable" else "missing"
+    if outcome.reason == "as_of lookahead blocked":
+        status = "missing"
+    return (
+        ItemStatus(name="results", status=status, reason=outcome.reason, source=outcome.source),
+        outcome.result,
+        outcome.source,
+        outcome.results_as_of,
+        0,
+    )
 
 
 def _horses(card: RaceCard | None, reader, post, on: date):

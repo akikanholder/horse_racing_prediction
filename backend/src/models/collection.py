@@ -1,4 +1,4 @@
-"""収集の項目ステータス。確定結果・払戻・CSV はここには出さない。"""
+"""収集の項目ステータス。CSV はここには出さない。確定結果は境界日で取得元を分ける。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from backend.datalab.status import DatalabStatus
 from backend.models.horse import HorseBasicInfo
 from backend.models.progeny_going import ProgenyGoingStat
+from backend.models.race import SettledRaceResult
 from backend.models.training import Training
 
 
@@ -52,6 +53,15 @@ class CollectedRace(BaseModel):
     race_id: str
     items: list[ItemStatus] = Field(default_factory=list)
     horses: list[CollectedHorse] = Field(default_factory=list)
+    settled: SettledRaceResult | None = Field(
+        None, description="確定結果。境界日以前はスナップショット。以後は蓄積か公式"
+    )
+    results_as_of: date | None = Field(
+        None, description="このレースの確定結果を切ったスナップショットの最終日"
+    )
+    result_source: str | None = Field(
+        None, description="datalab / post_d / jra_accessS。取れないときは null"
+    )
 
 
 class DataFreshness(BaseModel):

@@ -23,6 +23,8 @@ OddsSource = Literal[
     "netkeiba_html",
     "netkeiba_js",
     "headless",
+    "datalab",
+    "post_d",
 ]
 OddsKind = Literal["yoso", "live", "result"]
 BetType = Literal["win", "wide", "umaren", "sanrenpuku", "place"]

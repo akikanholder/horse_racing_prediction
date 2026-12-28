@@ -228,6 +228,31 @@ class DatalabReader:
             tables.update(V2_TABLES)
         self._have = {table: _columns(conn, table) for table in tables}
 
+    def table_columns(self, table: str) -> set[str]:
+        """表の列。無い表は空集合。必須スキーマの検査はしない。"""
+        if table in self._have:
+            return set(self._have[table])
+        return _columns(self._conn, table)
+
+    def has_table(self, table: str) -> bool:
+        """任意の表があるか。v2 に無い払戻・オッズ表の欠損判定に使う。"""
+        return bool(self.table_columns(table))
+
+    def fetch_table(self, table: str) -> list[dict[str, object]]:
+        """任意の表の全行。表が無い、または空なら空リスト。落とさない。"""
+        columns = self.table_columns(table)
+        if not columns:
+            return []
+        chosen = ", ".join(sorted(columns))
+        try:
+            rows = self._conn.execute(f"SELECT {chosen} FROM {table}").fetchall()
+        except sqlite3.Error:
+            return []
+        found: list[dict[str, object]] = []
+        for row in rows:
+            found.append({column: row[column] for column in row.keys()})
+        return found
+
     def close(self) -> None:
         self._conn.close()
 

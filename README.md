@@ -248,6 +248,7 @@ with TrackInfoService() as service:
 - 探す順は `--snapshot`、環境変数 `HRP_DATALAB_SNAPSHOT`、`$HRP_STATE_DIR/datalab/snapshot.sqlite`（`HRP_STATE_DIR` が無ければ `~/.local/state/horse_racing_prediction/datalab/snapshot.sqlite`）。
 - 確定結果として使う最終日は、表にある最大の日付ではない。`data_kubun` が確定のレースの最終日で、スナップショットでは `results_as_of` と `db_as_of` が同じ日。出馬表段階まで入っている最終日は `entries_as_of`。
 - `db_as_of` より後の確定結果は、box 側の `state_dir()/datalab/post_d.sqlite` に蓄積する。`result` が確定かつ完備のときだけ書き、同じレースの二度目は上書きする。記録に失敗しても取得結果は返し、warning に理由を残す。
+- `result` / `history` / `collect` は、`results_as_of` 以前の確定結果・払戻・過去最終オッズをスナップショットから読み、この期間は JRA 公式へ出ない。以後は蓄積を先に見て、無い分だけ `accessS`。差の遡及は `python -m backend.cli datalab backfill --until YYYY-MM-DD --max-days 1`。
 - 近走は、スナップショット（確定日以前）＋蓄積（確定日より後）＋出馬表の馬柱（まだ無い走だけ）を新しい順に最大 20 走。対象レースの開催日より前だけを使う。
 - スナップショットが読めないときは、馬単体は `horse page is not supported until the JRA horse page is added (datalab_unavailable: not_found)` のように理由コードを足して終わり、出走馬一覧は馬柱 4 走と warning `runs 5-20 are not on the JRA race card until the horse page is added` のまま。
 - スナップショットにいない馬は馬柱と蓄積だけで組み、`gap_codes` に `horse_not_in_snapshot`。出馬表の前走が確定日より後で蓄積に無いときは `last_run_not_accumulated`。初出走で馬柱も蓄積もスナップショットも無いときは `debut_profile_missing`。競走馬ページ（accessU）はこの理由が付いた馬だけを、別の作業で取る。
