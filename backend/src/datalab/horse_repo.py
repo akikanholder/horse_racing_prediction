@@ -11,6 +11,7 @@ from backend.datalab.codes import disposition_for_abnormal, pedigree_roles
 from backend.datalab.convert import passing_order
 from backend.datalab.ids import normalize_registration
 from backend.datalab.post_d import PostDStore
+from backend.datalab.results import convert_raw_run
 from backend.datalab.snapshot import DatalabReader
 from backend.datalab.snapshot_schema import INCREMENT_SCOPES, distance_band
 from backend.models.horse import (
@@ -159,9 +160,9 @@ def merge_runs(
         chosen.append(perf)
 
     for row in snapshot_runs:
-        add(_performance_from_row(row, "datalab"))
+        add(_performance_from_row(convert_raw_run(row), "datalab"))
     for row in post_runs:
-        add(_performance_from_row(row, "post_d"))
+        add(_performance_from_row(convert_raw_run(row), "post_d"))
     latest = max((item.race_date for item in chosen), default=None)
     for start in card_starts:
         perf = _performance_from_card(start)

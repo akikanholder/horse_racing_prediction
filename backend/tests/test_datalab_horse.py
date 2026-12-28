@@ -9,8 +9,10 @@ from datetime import date, datetime
 import pytest
 
 from backend.cli import cmd_datalab_status, cmd_horse
-from backend.datalab.horse_repo import HorseRepository
+from backend.datalab.convert import parse_last_3f, parse_last_4f, parse_win_odds
+from backend.datalab.horse_repo import HorseRepository, merge_runs
 from backend.datalab.post_d import PostDStore
+from backend.datalab.results import convert_raw_run
 from backend.datalab.snapshot import open_snapshot
 from backend.datalab.status import datalab_status
 from backend.models.race import CardPastStart, Race, RaceCard, RaceEntry, horse_track_bias
@@ -345,6 +347,68 @@ def test_assemble_basic_matches_assemble_race(tmp_path, monkeypatch):
             for entry in entries
         ]
         assert [horse.model_dump() for horse in together] == [horse.model_dump() for horse in alone]
+    finally:
+        reader.close()
+        post.close()
+
+
+def test_collection_converts_raw_odds_and_furlongs_with_shared_parsers():
+    raw = {
+        "race_date": date(2026, 11, 30),
+        "venue": "東京",
+        "venue_code": "05",
+        "race_no": 1,
+        "race_name": "換算",
+        "tansho_odds": "0045",
+        "kohan_3f": "345",
+        "kohan_4f": "460",
+        "finish_order": 1,
+        "umaban": 1,
+    }
+    converted = convert_raw_run(raw)
+    assert converted["win_odds"] == parse_win_odds("0045")
+    assert converted["last_3f"] == parse_last_3f("345")
+    assert converted["last_4f"] == parse_last_4f("460")
+    merged = merge_runs([raw], [], [], before=date(2026, 12, 7))
+    assert len(merged) == 1
+    assert merged[0].odds == pytest.approx(4.5)
+    assert merged[0].last_3f == pytest.approx(34.5)
+    kept = merge_runs(
+        [
+            {
+                "race_date": date(2026, 11, 23),
+                "venue": "東京",
+                "venue_code": "05",
+                "race_no": 1,
+                "race_name": "正規",
+                "win_odds": 4.5,
+                "last_3f": 34.5,
+                "last_4f": 46.0,
+            }
+        ],
+        [],
+        [],
+        before=date(2026, 12, 7),
+    )
+    assert kept[0].odds == pytest.approx(4.5)
+    assert kept[0].last_3f == pytest.approx(34.5)
+
+
+def test_snapshot_reader_keeps_normalized_odds_and_furlongs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
+    snap = tmp_path / "snap.sqlite"
+    build_snapshot(snap)
+    reader = open_snapshot(snap)
+    post = PostDStore(tmp_path / "post.sqlite")
+    try:
+        rows = reader.runs([H_MANY], before=date(2026, 12, 7))[H_MANY]
+        newest = next(row for row in rows if row.get("race_name") == "NEW")
+        assert newest["win_odds"] == pytest.approx(4.5)
+        assert newest["last_3f"] == pytest.approx(34.5)
+        horse = HorseRepository(reader, post).assemble_horse(H_MANY, before=date(2026, 12, 7))
+        performance = next(item for item in horse.performances if item.race_name == "NEW")
+        assert performance.odds == pytest.approx(4.5)
+        assert performance.last_3f == pytest.approx(34.5)
     finally:
         reader.close()
         post.close()

@@ -10,10 +10,10 @@ import pytest
 
 from backend.datalab import provisional
 from backend.datalab.connection import REQUIRED_COLUMNS, connect_jvdata, probe_jvdata
-from backend.datalab.convert import parse_workout_lap, parse_workout_total
+from backend.datalab.convert import parse_workout_lap, parse_workout_total, workout_sum_is_missing
 from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
 from backend.datalab.snapshot_schema import SCHEMA_VERSION, SLOP_COLUMNS, WOOD_COLUMNS
-from backend.datalab.workouts import assemble_horse_training, workout_coverage
+from backend.datalab.workouts import _from_row, assemble_horse_training, workout_coverage
 from backend.models.training import Workout, gap_warning
 from backend.utils.host_policy import HostCooldown
 from tests.datalab_fixtures import (
@@ -340,6 +340,79 @@ def test_assembly_reraises_a_gate_exception(tmp_path: Path, monkeypatch):
             assemble_horse_training(target_date=date(2026, 12, 7), reader=reader, ketto=H_MANY)
     finally:
         reader.close()
+
+
+def test_mismatched_workout_sum_is_missing_in_assembly(tmp_path: Path):
+    path = tmp_path / "v2.sqlite"
+    build_snapshot_v2(path)
+    reader = open_snapshot(path)
+    try:
+        page = reader.workouts([H_MANY], before=date(2026, 12, 7), window_days=120)
+        mismatched = next(
+            row for row in page.slop[H_MANY] if row["workout_date"] == date(2026, 11, 18)
+        )
+        assert mismatched["total_3f"] == pytest.approx(50.0)
+        assert workout_sum_is_missing(
+            float(mismatched["total_3f"]),
+            [float(mismatched["lap_3f"]), float(mismatched["lap_2f"]), float(mismatched["lap_1f"])],
+        )
+        training = assemble_horse_training(
+            target_date=date(2026, 12, 7),
+            reader=reader,
+            ketto=H_MANY,
+            netkeiba_status="not_collected",
+        )
+        clocks = {(row.date, row.course): (row.distance, row.time) for row in training.workouts}
+        assert clocks[(date(2026, 11, 20), "美浦 坂路")] == ("3F", "49.4")
+        assert clocks[(date(2026, 11, 18), "美浦 坂路")] == ("2F", "33.6")
+        raw = assemble_horse_training(
+            target_date=date(2026, 12, 7),
+            reader=reader,
+            ketto=H_FEW,
+            netkeiba_status="not_collected",
+        )
+        assert any(row.time == "49.4" and row.source == "datalab_slop" for row in raw.workouts)
+    finally:
+        reader.close()
+
+
+def test_raw_workout_clocks_use_the_shared_parsers():
+    built = _from_row(
+        {
+            "workout_date": date(2026, 11, 20),
+            "tracen": "美浦",
+            "total_4f": None,
+            "lap_4f": None,
+            "total_3f": "0494",
+            "lap_3f": "158",
+            "total_2f": "0336",
+            "lap_2f": "170",
+            "lap_1f": "166",
+        },
+        "datalab_slop",
+        "坂路",
+        (4, 3, 2, 1),
+    )
+    assert built is not None
+    assert built.time == "49.4"
+    assert built.distance == "3F"
+    mismatch = _from_row(
+        {
+            "workout_date": date(2026, 11, 18),
+            "tracen": "美浦",
+            "total_3f": "0500",
+            "lap_3f": "158",
+            "total_2f": "0336",
+            "lap_2f": "170",
+            "lap_1f": "166",
+        },
+        "datalab_slop",
+        "坂路",
+        (4, 3, 2, 1),
+    )
+    assert mismatch is not None
+    assert mismatch.distance == "2F"
+    assert mismatch.time == "33.6"
 
 
 def test_empty_as_of_makes_that_side_empty(tmp_path: Path):

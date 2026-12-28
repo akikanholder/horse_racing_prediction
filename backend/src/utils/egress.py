@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,7 +27,9 @@ _ALLOW_PATH = Path(__file__).with_name("egress_allow.json")
 _PROOF_NAME = "egress-proof.json"
 _DENIAL_NAME = "egress-denials.jsonl"
 # プロセス内だけ。ファイルの proof は取得を許可しない。
-_LIVE: dict[int, tuple[datetime, Decision]] = {}
+# キーは ``fetch`` そのもの。``id()`` は使わない。回収後に同じ id が再利用されても、
+# 前の判定は残らない。弱参照できない ``fetch`` はキャッシュしない。
+_LIVE: weakref.WeakKeyDictionary[Fetch, tuple[datetime, Decision]] = weakref.WeakKeyDictionary()
 _ASN_FIELDS = ("arin_originas0_originautnums", "originAutnum", "asn")
 logger = logging.getLogger(__name__)
 
@@ -183,19 +186,35 @@ def live_allows_netkeiba(fetch: Fetch, *, now: datetime) -> Decision:
     ファイルの proof は見ない。結果はプロセスのメモリに ``LIVE_TTL`` だけ残す。
     ASN が許可リスト（P22。既定は 4713）に無ければ許可しない。判定できないときも許可しない。
     """
-    key = id(fetch)
-    cached = _LIVE.get(key)
-    if cached is not None and now < cached[0]:
-        return cached[1]
+    cached = _cached_live(fetch, now)
+    if cached is not None:
+        return cached
     decision = _probe_live(fetch)
     if decision.allowed and decision.matched_by != "asn":
         decision = Decision(False, "asn_not_in_rdap", org=decision.org, country=decision.country)
     if decision.allowed and decision.asn not in egress_asns():
         decision = Decision(False, "asn_not_allowed", asn=decision.asn, org=decision.org, country=decision.country)
-    _LIVE[key] = (now + LIVE_TTL, decision)
+    _store_live(fetch, now + LIVE_TTL, decision)
     if not decision.allowed:
         record_egress_denial(decision, now)
     return decision
+
+
+def _cached_live(fetch: Fetch, now: datetime) -> Decision | None:
+    try:
+        cached = _LIVE.get(fetch)
+    except TypeError:
+        return None
+    if cached is not None and now < cached[0]:
+        return cached[1]
+    return None
+
+
+def _store_live(fetch: Fetch, expires_at: datetime, decision: Decision) -> None:
+    try:
+        _LIVE[fetch] = (expires_at, decision)
+    except TypeError:
+        return
 
 
 def record_egress_denial(decision: Decision, now: datetime) -> None:

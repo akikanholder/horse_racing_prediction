@@ -12,6 +12,7 @@ import pytest
 from backend.scrapers.netkeiba_training import (
     fetch_oikiri,
     import_oikiri,
+    is_blocked_page,
     oikiri_url,
     parse_oikiri_html,
 )
@@ -113,6 +114,95 @@ def test_parser_keeps_only_printed_fields_and_rejects_a_bad_page():
     assert parse_oikiri_html("<html>captcha</html>").status == "stopped"
 
 
+def test_blocked_page_ignores_ordinary_oikiri_text_and_scripts():
+    ordinary = PAGE.replace(
+        "テストホース",
+        "チャレンジカップ出走の Challenge Horse",
+    ).replace(
+        "動き良い",
+        "captcha という語がコメントにある",
+    )
+    ordinary = ordinary.replace(
+        "</body>",
+        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+        "<script>window.challenge = 'captcha';</script></body>",
+    )
+    assert is_blocked_page(ordinary) is False
+    assert parse_oikiri_html(ordinary).status == "ok"
+    named = (
+        "<html><head><title>Challenge Cup 2026</title></head>"
+        "<body><h1>第403回 調教</h1><table class='OikiriAll'>"
+        "<tr class='Horse'><td class='HorseName'>Captchaではない馬</td>"
+        "<td><div class='Workout' data-date='2026-11-20' data-course='美浦 坂路' "
+        "data-time='52.8'></div></td></tr></table></body></html>"
+    )
+    assert is_blocked_page(named) is False
+    assert parse_oikiri_html(named).status == "ok"
+
+
+def test_blocked_page_detects_captcha_and_challenge_interstitials():
+    assert is_blocked_page("<html>CAPTCHA</html>") is True
+    assert parse_oikiri_html("<html>CAPTCHA</html>").status == "stopped"
+    captcha_title = (
+        "<html><head><title>CAPTCHA認証</title></head><body>" + ("wait " * 40) + "</body></html>"
+    )
+    assert is_blocked_page(captcha_title) is True
+    japanese = "<html><head><title>キャプチャ認証</title></head><body>continue</body></html>"
+    assert is_blocked_page(japanese) is True
+    challenge = (
+        "<html><head><title>Just a moment...</title></head><body>"
+        + ("please wait " * 40)
+        + "</body></html>"
+    )
+    assert is_blocked_page(challenge) is True
+    form = (
+        "<html><head><title>News</title></head><body>"
+        '<form id="cf-challenge"></form>' + ("story " * 40) + "</body></html>"
+    )
+    assert is_blocked_page(form) is True
+    heading = "<html><body><h1>Access Denied</h1><p>403 Forbidden</p></body></html>"
+    assert is_blocked_page(heading) is True
+    assert parse_oikiri_html(challenge).reason == "captcha"
+
+
+def _long_refusal(marker: str) -> str:
+    filler = "この案内は通常の説明文として十分な長さを持たせています。" * 4
+    return (
+        "<html><head><title>お知らせ</title></head><body>"
+        f"<p>{filler}</p><p>{marker}</p>"
+        "<p>詳細は時間をおいてから再度お試しください。担当窓口までご連絡ください。</p>"
+        "</body></html>"
+    )
+
+
+def test_long_http200_refusal_without_title_or_table_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    pages = {
+        "access_denied": _long_refusal("Access Denied"),
+        "captcha": _long_refusal("captcha"),
+        "robot": _long_refusal("ロボットではありません"),
+        "traffic": _long_refusal("unusual traffic"),
+        "denied_ja": _long_refusal("アクセスが拒否されました"),
+        "recaptcha": (
+            "<html><head><title>お知らせ</title></head><body>"
+            "<p>" + ("確認のための説明文です。" * 8) + "</p>"
+            '<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>'
+            "</body></html>"
+        ),
+    }
+    for html in pages.values():
+        assert "OikiriAll" not in html
+        assert is_blocked_page(html) is True
+        parsed = parse_oikiri_html(html)
+        assert parsed.status == "stopped"
+        assert parsed.reason == "captcha"
+        fetch = _Fetch(html=html)
+        fetched = _call(fetch)
+        assert fetched.status == "stopped"
+        assert fetched.reason == "captcha"
+        assert len(_oikiri_urls(fetch)) == 1
+
+
 def test_url_is_only_the_oikiri_page_and_other_paths_are_refused():
     url = oikiri_url(RACE, kai=4, day_number=2)
     assert url == "https://race.netkeiba.com/race/oikiri.html?race_id=202607040211&type=1"
@@ -142,9 +232,7 @@ def test_url_is_only_the_oikiri_page_and_other_paths_are_refused():
 
 
 def _call(fetch: _Fetch, now: datetime = NOW):
-    return fetch_oikiri(
-        RACE, kai=4, day_number=2, race_date=None, proof=None, fetch=fetch, now=now
-    )
+    return fetch_oikiri(RACE, kai=4, day_number=2, race_date=None, proof=None, fetch=fetch, now=now)
 
 
 def test_a_saved_proof_does_not_send_when_the_live_asn_is_not_ocn(tmp_path, monkeypatch):

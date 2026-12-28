@@ -8,7 +8,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from backend.datalab.convert import gap_threshold_days, same_day_workouts_kept_together
+from backend.datalab.convert import (
+    gap_threshold_days,
+    parse_workout_lap,
+    parse_workout_total,
+    same_day_workouts_kept_together,
+    workout_sum_is_missing,
+)
 from backend.datalab.snapshot import DatalabReader, WorkoutRead
 from backend.models.training import (
     Training,
@@ -163,18 +169,53 @@ def _clocks(
 ) -> tuple[tuple[str, str] | None, list[TrainingSplit]]:
     chosen: tuple[str, str] | None = None
     splits: list[TrainingSplit] = []
+    saw_total = False
+    saw_mismatch = False
     for furlong in furlongs:
-        total = row.get(f"total_{furlong}f")
-        lap = row.get(f"lap_{furlong}f")
-        if isinstance(lap, (int, float)):
-            splits.append(TrainingSplit(label=f"{furlong}F", time=_seconds(float(lap))))
-        if chosen is None and isinstance(total, (int, float)):
-            chosen = (f"{furlong}F", _seconds(float(total)))
-    if chosen is None:
+        total = _total_seconds(row.get(f"total_{furlong}f"))
+        lap = _lap_seconds(row.get(f"lap_{furlong}f"))
+        if lap is not None:
+            splits.append(TrainingSplit(label=f"{furlong}F", time=_seconds(lap)))
+        if total is None:
+            continue
+        saw_total = True
+        interval = _interval_laps(row, furlong)
+        if interval and workout_sum_is_missing(total, interval):
+            saw_mismatch = True
+            continue
+        if chosen is None:
+            chosen = (f"{furlong}F", _seconds(total))
+    if chosen is None and not (saw_mismatch and saw_total):
         for split in splits:
             chosen = (split.label, split.time)
             break
     return chosen, splits
+
+
+def _total_seconds(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    return parse_workout_total(raw)
+
+
+def _lap_seconds(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    return parse_workout_lap(raw)
+
+
+def _interval_laps(row: dict[str, object], furlong: int) -> list[float]:
+    laps: list[float] = []
+    for step in range(furlong, 0, -1):
+        lap = _lap_seconds(row.get(f"lap_{step}f"))
+        if lap is None:
+            return []
+        laps.append(lap)
+    return laps
 
 
 def _seconds(value: float) -> str:

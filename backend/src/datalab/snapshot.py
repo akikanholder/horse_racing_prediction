@@ -10,6 +10,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from backend.datalab.codes import is_confirmed_data_kubun, is_valid_workout_kubun
+from backend.datalab.convert import (
+    parse_last_3f,
+    parse_last_4f,
+    parse_win_odds,
+    parse_workout_lap,
+    parse_workout_total,
+)
 from backend.datalab.snapshot_schema import (
     ACCEPTED_SCHEMA_VERSIONS,
     ANCESTOR_COLUMNS,
@@ -200,8 +207,40 @@ def _coerce(column: str, value: object) -> object:
     if column in _INTS:
         return int(value)  # type: ignore[arg-type]
     if column in _FLOATS:
+        converted = _converted_float(column, value)
+        if converted is not None or _looks_like_raw_fixed(column, value):
+            return converted
         return float(value)  # type: ignore[arg-type]
     return value
+
+
+def _looks_like_raw_fixed(column: str, value: object) -> bool:
+    text = str(value).strip()
+    if not text.isdigit():
+        return False
+    if column == "win_odds":
+        return len(text) == 4
+    if column in {"last_3f", "last_4f"}:
+        return len(text) == 3
+    if column.startswith("total_"):
+        return len(text) == 4
+    if column.startswith("lap_"):
+        return len(text) == 3
+    return False
+
+
+def _converted_float(column: str, value: object) -> float | None:
+    if column == "win_odds":
+        return parse_win_odds(value) if _looks_like_raw_fixed(column, value) else None
+    if column == "last_3f":
+        return parse_last_3f(value) if _looks_like_raw_fixed(column, value) else None
+    if column == "last_4f":
+        return parse_last_4f(value) if _looks_like_raw_fixed(column, value) else None
+    if column.startswith("total_") and _looks_like_raw_fixed(column, value):
+        return parse_workout_total(value)
+    if column.startswith("lap_") and _looks_like_raw_fixed(column, value):
+        return parse_workout_lap(value)
+    return None
 
 
 def _row_dict(row: sqlite3.Row, columns: tuple[str, ...]) -> dict[str, object]:
