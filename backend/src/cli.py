@@ -373,9 +373,70 @@ def cmd_datalab(args):
         return
     print(
         "使い方: python -m backend.cli datalab status [--snapshot PATH] [--date YYYY-MM-DD] [--json]\n"
-        "        python -m backend.cli datalab backfill --until YYYY-MM-DD [--max-days N] [--snapshot PATH] [--as-of YYYY-MM-DD] [--json]"
+        "        python -m backend.cli datalab backfill --until YYYY-MM-DD [--max-days N] [--snapshot PATH] [--as-of YYYY-MM-DD] [--json]\n"
+        "        python -m backend.cli datalab export-annual --year YYYY --out-dir DIR [--db PATH] [--gzip|--no-gzip] [--bom]"
     )
     sys.exit(1)
+
+
+def cmd_datalab_export_annual(args):
+    """年次解析用 CSV 4 種と manifest.json を書く。外部通信はしない。"""
+    from backend.datalab.annual_csv import AnnualCsvError, export_annual_csv, resolve_years
+    from backend.datalab.connection import FIXED_DB_PATH, DatalabPathRejected
+
+    try:
+        years = resolve_years(year=args.year, from_year=args.from_year, to_year=args.to_year)
+        db_path = args.db if args.db else FIXED_DB_PATH
+        report = export_annual_csv(
+            db_path=db_path,
+            out_dir=args.out_dir,
+            years=years,
+            gzip_output=args.gzip,
+            bom=args.bom,
+            allow_path_override=bool(args.db),
+        )
+    except (AnnualCsvError, DatalabPathRejected) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print_json(
+            {
+                "db_path": report.db_path,
+                "gzip": report.gzip,
+                "bom": report.bom,
+                "years": [
+                    {
+                        "year": item.year,
+                        "out_dir": str(item.out_dir),
+                        "results_as_of": None
+                        if item.results_as_of is None
+                        else item.results_as_of.isoformat(),
+                        "created_at_jst": item.created_at_jst,
+                        "warnings": item.warnings,
+                        "files": [
+                            {
+                                "name": recorded.name,
+                                "rows": recorded.rows,
+                                "bytes": recorded.bytes,
+                                "sha256": recorded.sha256,
+                                "compressed": recorded.compressed,
+                            }
+                            for recorded in item.files
+                        ],
+                    }
+                    for item in report.years
+                ],
+            }
+        )
+        return
+    for item in report.years:
+        print(f"year: {item.year}")
+        print(f"out_dir: {item.out_dir}")
+        print(f"results_as_of: {item.results_as_of}")
+        for recorded in item.files:
+            print(f"  {recorded.name} rows={recorded.rows} bytes={recorded.bytes}")
+        if item.warnings:
+            print("warnings: " + "; ".join(item.warnings))
 
 
 def cmd_datalab_backfill(args):
@@ -1861,6 +1922,34 @@ def main():
     datalab_backfill.add_argument("--as-of", type=_iso_date, default=None, help="この日以降は取らない")
     datalab_backfill.add_argument("--json", action="store_true", help="JSON形式で出力")
     datalab_backfill.set_defaults(func=cmd_datalab_backfill)
+    datalab_export = datalab_sub.add_parser(
+        "export-annual",
+        help="確定レースの年次解析 CSV 4 種と manifest.json を書く。外部通信はしない",
+    )
+    datalab_export.add_argument("--year", type=int, default=None, help="対象年。YYYY")
+    datalab_export.add_argument(
+        "--from-year", dest="from_year", type=int, default=None, help="開始年。含む"
+    )
+    datalab_export.add_argument(
+        "--to-year", dest="to_year", type=int, default=None, help="終了年。含む"
+    )
+    datalab_export.add_argument(
+        "--out-dir", required=True, help="出力先。年ごとのサブフォルダを作る"
+    )
+    datalab_export.add_argument(
+        "--db",
+        default=None,
+        help="読み取り専用で開く jvdata.db。省略時は固定パス。immutable=1 は使わない",
+    )
+    datalab_export.add_argument(
+        "--gzip",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="CSV を .csv.gz にする。既定はオン。Drive の 100 MB 上限向け",
+    )
+    datalab_export.add_argument("--bom", action="store_true", help="UTF-8 BOM を付ける")
+    datalab_export.add_argument("--json", action="store_true", help="JSON形式で出力")
+    datalab_export.set_defaults(func=cmd_datalab_export_annual)
     datalab_parser.set_defaults(func=cmd_datalab)
 
     courses_parser = subparsers.add_parser("courses", help="コース情報を取得")
