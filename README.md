@@ -262,6 +262,8 @@ python -m backend.cli datalab status --date 2026-12-06 --json
 
 `datalab status` は実 DB を開かない。`days_behind` は対象日と確定日の差で、差が開いていてもそれだけでは異常にしない。
 
+年次の解析用 CSV（レース・出走・払戻・単勝複勝オッズ）は `python -m backend.cli datalab export-annual`。列と Drive 配置は [docs/analytics_csv_spec.md](docs/analytics_csv_spec.md)。
+
 ## 確定結果
 
 `GET /api/races/{race_id}/result` と `python -m backend.cli result <race_id>` は、確定した1レースの着順と払戻を返す。マーク×着順の事後ログ用。レース前の期待値の入力に混ぜない。
