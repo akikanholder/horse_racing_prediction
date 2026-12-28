@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -14,8 +15,10 @@ from backend.utils.egress import (
     AllowList,
     check_self,
     judge,
+    live_allows_netkeiba,
     load_allow,
     load_proof,
+    reset_live_cache,
 )
 from backend.utils.host_policy import HostCooldown
 
@@ -137,3 +140,39 @@ def test_warp_does_not_call_rdap_and_a_gate_error_is_not_swallowed(tmp_path, mon
 
     with pytest.raises(HostCooldown):
         check_self(_Gate(), now=NOW)
+
+
+def test_live_cache_is_tied_to_the_fetch_object_not_its_id(tmp_path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path))
+    reset_live_cache()
+    allowed = _Fetch(_trace(), _rdap(asn="4713"))
+    first = live_allows_netkeiba(allowed, now=NOW)
+    assert first.allowed is True
+    reused = live_allows_netkeiba(allowed, now=NOW + timedelta(seconds=30))
+    assert reused.allowed is True
+    assert sum(1 for url in allowed.urls if "rdap.org" in url) == 1
+
+    other = _Fetch(_trace(), _rdap(asn="9999"))
+    denied = live_allows_netkeiba(other, now=NOW)
+    assert denied.allowed is False
+    assert denied.reason == "asn_not_allowed"
+    assert any("rdap.org" in url for url in other.urls)
+
+    old_id = id(allowed)
+    del allowed
+    gc.collect()
+    replacement = None
+    held: list[_Fetch] = []
+    for _ in range(20000):
+        candidate = _Fetch(_trace(), _rdap(asn="9999"))
+        if id(candidate) == old_id:
+            replacement = candidate
+            break
+        held.append(candidate)
+    if replacement is None:
+        replacement = _Fetch(_trace(), _rdap(asn="9999"))
+    after_gc = live_allows_netkeiba(replacement, now=NOW)
+    assert after_gc.allowed is False
+    assert after_gc.reason == "asn_not_allowed"
+    assert any("cdn-cgi/trace" in url for url in replacement.urls)
+    reset_live_cache()

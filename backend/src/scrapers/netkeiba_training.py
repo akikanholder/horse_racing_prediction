@@ -18,6 +18,7 @@ from bs4 import BeautifulSoup
 from backend.datalab.ids import netkeiba_id_from_race_code, race_code_from_parts
 from backend.models.training import TrainingSplit, Workout
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, raise_if_gate
+from backend.scrapers.page_fallback import page_block_reason
 from backend.scrapers.race_ids import parse_race_id
 from backend.utils.egress import EgressProof, live_allows_netkeiba
 from backend.utils.host_policy import NETKEIBA_OIKIRI_ORIGIN, ResponseRefused, state_dir
@@ -100,9 +101,47 @@ def is_login_page(html: str) -> bool:
     return False
 
 
+_SHORT_BLOCK_MARKERS = (
+    "captcha",
+    "キャプチャ",
+    "画像認証",
+    "ロボットではありません",
+    "unusual traffic",
+    "access denied",
+    "アクセスが拒否",
+)
+
+
 def is_blocked_page(html: str) -> bool:
-    lowered = html.casefold()
-    return "captcha" in lowered or "challenge" in lowered
+    """ブロックページ。題名・見出し・チャレンジ用の印を見る。
+
+    レース名、馬名、記事本文、通常ページのスクリプトに ``captcha`` や
+    ``challenge`` が含まれるだけでは止めない。大文字小文字は区別しない。
+    """
+    soup = BeautifulSoup(html or "", "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title is not None else ""
+    heading = ""
+    h1 = soup.find("h1")
+    if h1 is not None:
+        heading = h1.get_text(" ", strip=True)
+    if _short_block_label(title) or _short_block_label(heading):
+        return True
+    reason = page_block_reason(html)
+    if soup.select_one("table.OikiriAll") is not None:
+        return reason == "challenge"
+    if reason in {"captcha", "challenge", "http_403"}:
+        return True
+    for script in soup.find_all("script"):
+        script.decompose()
+    text = soup.get_text(" ", strip=True)
+    return len(text) <= 80 and _short_block_label(text)
+
+
+def _short_block_label(label: str) -> bool:
+    compact = " ".join(label.split()).casefold()
+    if not compact:
+        return False
+    return any(marker in compact for marker in _SHORT_BLOCK_MARKERS)
 
 
 def fetch_oikiri(
