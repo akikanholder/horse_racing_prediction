@@ -45,6 +45,16 @@ def is_confirmed_data_kubun(raw: object) -> bool:
     return any(cand in allowed for cand in _candidates(raw))
 
 
+def is_payout_data_kubun(raw: object) -> bool:
+    """払戻（HR）として読む ``data_kubun`` か。確定は ``2`` だけ。NULL・空は読まない。"""
+    return any(cand == "2" for cand in _candidates(raw))
+
+
+def is_final_odds_data_kubun(raw: object) -> bool:
+    """過去最終オッズ（O1）として読む ``data_kubun`` か。確定は ``5`` だけ。NULL・空は読まない。"""
+    return any(cand == "5" for cand in _candidates(raw))
+
+
 def _named(table: dict[str, object], raw: object) -> str | None:
     name = _lookup(table, raw)
     return name if isinstance(name, str) else None

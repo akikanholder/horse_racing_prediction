@@ -127,6 +127,16 @@ PR-7 の書き出しと、読み取りが共有する契約。実体は SQLite 1
 
 収集はスナップショットの `sire_going` を底にする。対象日が `results_as_of` より後のときだけその底を使い、`results_as_of` より後かつ対象日より前の蓄積確定結果を父・母父ごとに足す。底だけの `source` は `datalab_jra_all_progeny`、増分を足したら `datalab_jra_all_progeny+official_after`。`as_of` と `scope_note` を残す。対象日が `results_as_of` 以前なら底は先読みになるので使わず、理由 `sire_going_lookahead`。表が空なら `sire_going_empty`。スナップショットが無ければ `datalab_unavailable`。どれも JRA 公式の競走馬ページは開かない。
 
+## 確定結果・払戻・過去最終オッズ（PR-6）
+
+`results_as_of` 以前の確定結果はスナップショットの `runs` だけを読む。この期間の JRA 公式 HTTP は 0 件。確定レース・馬毎成績は `data_kubun='7'` だけ。`'1'` `'2'` `'A'` NULL 空は読まない。
+
+払戻は任意の表（`payouts`、または HR 由来の `haraimodoshi` / `harai`）があるときだけ読む。採用は `data_kubun='2'` だけ。過去最終オッズは任意の表（`final_win_odds`、または O1 由来の `odds1_tansho` / `odds_tansho`）があるときだけ読み、`data_kubun='5'` だけ。表が無い、または空のときは欠損として続け、落とさない。v2 の必須表にはしない。
+
+単位は既存の変換に揃える。単勝は ÷10、走破タイムは MSST、上がり 3F は ÷10、レース後半 4F は RA の `kohan_4f`、着差は符号付き ÷10、斤量は ÷10、馬体重は 342〜998kg（999 以上は欠損）、馬場は 1良/2稍重/3重/4不良、芝と障害は芝列、ダートはダ列。
+
+`results_as_of` より後は、まず蓄積 `post_d` を見る。無いレースだけ公式 `accessS` で取り、蓄積へ冪等に書く。遡及は `python -m backend.cli datalab backfill --until YYYY-MM-DD --max-days N`。蓄積済みの日は飛ばす。ゲート例外は握りつぶさない。`--as-of` があるときは、その日以降の確定結果を読まない。
+
 ## 読み取り側の結合（参考）
 
 スナップショットの走（`race_date` < 対象日、かつ `db_as_of` 以前、確定の `data_kubun`）に、蓄積 `post_d`（`race_date` > `db_as_of` かつ < 対象日）と、出馬表の馬柱（結合済みの最新日より後、かつ対象日より前）を足す。重複のキーは `(race_date, 場)`。場名は競馬場コード 01〜10 の名称に揃える。新しい順に 20 走。馬柱の着差（印字）と DB の着差（秒）は比べない。出所は各走の `source` で分かる。

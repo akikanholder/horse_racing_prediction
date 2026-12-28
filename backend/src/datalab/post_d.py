@@ -1,6 +1,6 @@
 """最終確定日より後の確定結果を、box 側に蓄積する。
 
-払戻は保存しない（PR-6）。同じレースを二度記録しても 1 行のまま。
+同じレースを二度記録しても 1 行のまま。払戻と最終単勝は確定かつ complete のときだけ残す。
 """
 
 from __future__ import annotations
@@ -13,8 +13,14 @@ from pathlib import Path
 from backend.datalab.codes import ijo_label
 from backend.datalab.ids import normalize_registration, race_code_from_parts, race_key
 from backend.datalab.snapshot_schema import RUN_COLUMNS
-from backend.models.race import Race, SettledFinisher, SettledRaceResult
-from backend.scrapers.race_ids import parse_race_id
+from backend.models.race import Race, RacePayout, SettledFinisher, SettledRaceResult
+from backend.scrapers.race_ids import (
+    VENUE_BY_NAME,
+    parse_project_race_id,
+    parse_race_id,
+    project_parts_on_date,
+)
+from backend.utils.date_utils import tokyo_now
 from backend.utils.host_policy import state_dir
 
 POST_D_SOURCE = "jra_accessS"
@@ -100,7 +106,27 @@ def _create_sql() -> str:
         field_size INTEGER,
         fetched_at TEXT
     """
-    return f"CREATE TABLE IF NOT EXISTS settled_runs ({runs}); CREATE TABLE IF NOT EXISTS settled_races ({races});"
+    payouts = """
+        race_key TEXT NOT NULL,
+        bet_type TEXT NOT NULL,
+        combination TEXT NOT NULL,
+        payout INTEGER NOT NULL,
+        popularity INTEGER,
+        source TEXT,
+        fetched_at TEXT,
+        PRIMARY KEY (race_key, bet_type, combination, payout)
+    """
+    days = """
+        race_date TEXT PRIMARY KEY,
+        complete INTEGER NOT NULL,
+        fetched_at TEXT
+    """
+    return (
+        f"CREATE TABLE IF NOT EXISTS settled_runs ({runs}); "
+        f"CREATE TABLE IF NOT EXISTS settled_races ({races}); "
+        f"CREATE TABLE IF NOT EXISTS settled_payouts ({payouts}); "
+        f"CREATE TABLE IF NOT EXISTS settled_days ({days});"
+    )
 
 
 def _corners(passing: str | None) -> tuple[int | None, int | None, int | None, int | None]:
@@ -124,7 +150,13 @@ class PostDStore:
         self._conn = sqlite3.connect(self.path, timeout=30)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_create_sql())
+        self._ensure_columns()
         self._conn.commit()
+
+    def _ensure_columns(self) -> None:
+        have = {str(row[1]) for row in self._conn.execute("PRAGMA table_info(settled_runs)")}
+        if "horse_name" not in have:
+            self._conn.execute("ALTER TABLE settled_runs ADD COLUMN horse_name TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -143,6 +175,30 @@ class PostDStore:
         ).fetchone()
         return row is not None
 
+    def day_complete(self, raced: date) -> bool:
+        """その開催日の確定結果を取り終えたか。途中再開で日を飛ばす。"""
+        row = self._conn.execute(
+            "SELECT complete FROM settled_days WHERE race_date = ?",
+            (raced.isoformat(),),
+        ).fetchone()
+        return row is not None and int(row[0]) == 1
+
+    def mark_day_complete(self, raced: date, *, fetched_at: str | None = None) -> None:
+        """開催日を蓄積済みにする。同じ日の再実行は上書きする。"""
+        self._conn.execute(
+            "INSERT INTO settled_days (race_date, complete, fetched_at) VALUES (?, 1, ?) "
+            "ON CONFLICT(race_date) DO UPDATE SET complete=1, fetched_at=excluded.fetched_at",
+            (raced.isoformat(), fetched_at),
+        )
+        self._conn.commit()
+
+    def race_keys_on(self, raced: date) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT race_key FROM settled_races WHERE race_date = ? ORDER BY race_key",
+            (raced.isoformat(),),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
     def accumulated_through(self) -> date | None:
         """記録した確定結果の最新開催日。"""
         row = self._conn.execute("SELECT MAX(race_date) FROM settled_races").fetchone()
@@ -160,15 +216,29 @@ class PostDStore:
         if settled.result_phase != "confirmed" or not settled.complete:
             return RecordOutcome(False)
         parsed = parse_race_id(settled.race_id)
+        project = parse_project_race_id(settled.race_id)
         raced = (
-            settled.race_date or (race.race_date if race is not None else None) or parsed.race_date
+            settled.race_date
+            or (race.race_date if race is not None else None)
+            or (project.race_date if project is not None else None)
+            or parsed.race_date
         )
         venue_code = None
-        if race is not None and race.venue_code:
+        race_no = race.race_number if race is not None else None
+        if raced is not None:
+            parts = project_parts_on_date(settled.race_id, raced)
+            if parts is not None:
+                venue_code, race_no = parts
+        if venue_code is None and race is not None and race.venue_code:
             venue_code = race.venue_code
-        elif parsed.venue_code:
+        if venue_code is None and settled.venue:
+            venue_code = VENUE_BY_NAME.get(settled.venue)
+        if venue_code is None and project is not None:
+            venue_code = project.venue_code
+        if venue_code is None and parsed.venue_code:
             venue_code = parsed.venue_code
-        race_no = race.race_number if race is not None else parsed.race_number
+        if race_no is None and project is not None:
+            race_no = project.race_number
         if race_no is None:
             race_no = parsed.race_number
         key = race_key(raced, venue_code, race_no)
@@ -214,7 +284,7 @@ class PostDStore:
             )
         if not rows:
             return RecordOutcome(False, "post_d record skipped: no registration number")
-        columns = ["race_key", "fetched_at", "source", *RUN_COLUMNS]
+        columns = ["race_key", "fetched_at", "source", "horse_name", *RUN_COLUMNS]
         assignments = ", ".join(
             f"{column}=excluded.{column}"
             for column in columns
@@ -259,16 +329,95 @@ class PostDStore:
         delete_sql = (
             f"DELETE FROM settled_runs WHERE race_key = ? AND ketto_toroku_bango NOT IN ({marks})"
         )
+        payout_rows = [
+            (
+                key,
+                payout.bet_type,
+                payout.combination,
+                payout.payout,
+                payout.popularity,
+                payout.source or POST_D_SOURCE,
+                fetched,
+            )
+            for payout in settled.payouts
+            if payout.payout > 0
+        ]
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._conn.executemany(sql, rows)
             self._conn.execute(delete_sql, (key, *kept))
             self._conn.execute(race_sql, race_values)
+            self._conn.execute("DELETE FROM settled_payouts WHERE race_key = ?", (key,))
+            if payout_rows:
+                self._conn.executemany(
+                    "INSERT INTO settled_payouts ("
+                    "race_key, bet_type, combination, payout, popularity, source, fetched_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    payout_rows,
+                )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
             raise
         return RecordOutcome(True)
+
+    def settled_for(self, race_key_value: str) -> SettledRaceResult | None:
+        """蓄積した 1 レース。無ければ ``None``。"""
+        race = self._conn.execute(
+            "SELECT * FROM settled_races WHERE race_key = ?",
+            (race_key_value,),
+        ).fetchone()
+        if race is None:
+            return None
+        runs = self._conn.execute(
+            "SELECT * FROM settled_runs WHERE race_key = ? ORDER BY umaban",
+            (race_key_value,),
+        ).fetchall()
+        payouts = self._conn.execute(
+            "SELECT * FROM settled_payouts WHERE race_key = ? ORDER BY bet_type, combination",
+            (race_key_value,),
+        ).fetchall()
+        raced = date.fromisoformat(str(race["race_date"])) if race["race_date"] else None
+        stamp = _stamp(race["fetched_at"])
+        finishers = [_finisher_from_store(row, stamp) for row in runs]
+        race_id = race_key_value
+        return SettledRaceResult(
+            race_id=race_id,
+            race_name=race["race_name"],
+            race_date=raced,
+            venue=race["venue"],
+            distance=race["distance"],
+            track_type=race["track_type"],
+            track_condition=race["going"],
+            weather=race["weather"],
+            race_class=race["class_name"],
+            race_grade=race["grade"],
+            entry_count=race["field_size"],
+            fetched_at=stamp,
+            source="post_d",
+            complete=bool(finishers),
+            result_phase="confirmed" if finishers else None,
+            results=finishers,
+            payouts=[
+                RacePayout(
+                    bet_type=str(row["bet_type"]),
+                    combination=str(row["combination"]),
+                    payout=int(row["payout"]),
+                    popularity=row["popularity"],
+                    source="post_d",
+                    fetched_at=stamp,
+                )
+                for row in payouts
+            ],
+        )
+
+    def settled_on(self, raced: date) -> list[SettledRaceResult]:
+        found: list[SettledRaceResult] = []
+        for key in self.race_keys_on(raced):
+            item = self.settled_for(key)
+            if item is not None:
+                found.append(item)
+        return found
 
     def runs_for(
         self,
@@ -324,6 +473,64 @@ class PostDStore:
                 item["race_date"] = date.fromisoformat(str(item["race_date"]))
             found.append(item)
         return found
+
+
+def _stamp(raw: object):
+    if raw:
+        try:
+            parsed = datetime_from(str(raw))
+            if parsed is not None:
+                return parsed
+        except ValueError:
+            pass
+    return tokyo_now()
+
+
+def datetime_from(text: str):
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _finisher_from_store(row: sqlite3.Row, stamp) -> SettledFinisher:
+    abnormal = row["abnormal"] if "abnormal" in row.keys() else None
+    status = {
+        "取消": "scratched",
+        "除外": "excluded",
+        "中止": "did_not_finish",
+        "失格": "disqualified",
+    }.get(str(abnormal) if abnormal else "", "finished")
+    rank = row["finish_order"] if status == "finished" else None
+    corners = []
+    for column in ("corner1", "corner2", "corner3", "corner4"):
+        value = row[column] if column in row.keys() else None
+        if value:
+            corners.append(str(int(value)))
+    name = row["horse_name"] if "horse_name" in row.keys() else None
+    return SettledFinisher(
+        rank=rank,
+        status=status,  # type: ignore[arg-type]
+        status_label=None if status == "finished" else (str(abnormal) if abnormal else None),
+        bracket_number=row["wakuban"],
+        horse_number=row["umaban"],
+        horse_name=name,
+        horse_id=row["ketto_toroku_bango"],
+        weight=row["weight_carried"],
+        jockey_name=row["jockey"],
+        finish_time=row["finish_time"],
+        margin=row["margin"],
+        last_3f=row["last_3f"],
+        popularity=row["popularity"],
+        odds=row["win_odds"],
+        passing_order="-".join(corners) if corners else None,
+        horse_weight=row["body_weight"],
+        horse_weight_diff=row["body_weight_diff"],
+        source="post_d",
+        fetched_at=stamp,
+    )
 
 
 def _winner_name(results: list[SettledFinisher]) -> str | None:
@@ -396,5 +603,8 @@ def _finisher_row(
         "winner_name": own_winner,
         "running_style": None,
         "data_kubun": None,
+        "horse_name": finisher.horse_name,
     }
-    return tuple(values[column] for column in ("race_key", "fetched_at", "source", *RUN_COLUMNS))
+    return tuple(
+        values[column] for column in ("race_key", "fetched_at", "source", "horse_name", *RUN_COLUMNS)
+    )

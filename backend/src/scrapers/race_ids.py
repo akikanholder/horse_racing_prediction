@@ -170,6 +170,41 @@ def parse_race_id(race_id: str) -> ParsedRaceId:
     )
 
 
+def parse_project_race_id(race_id: str) -> ParsedRaceId | None:
+    """``YYYYMMDD`` + JRA 場 + R。netkeiba 判定はしない。日付が成立しないときは ``None``。"""
+    if len(race_id) < 12 or not race_id[:12].isdigit():
+        return None
+    body = race_id[:12]
+    race_number = int(body[10:12])
+    venue_code = body[8:10]
+    if venue_code not in VENUE_CODES or not 1 <= race_number <= 12:
+        return None
+    try:
+        meeting = date(int(body[:4]), int(body[4:6]), int(body[6:8]))
+    except ValueError:
+        return None
+    return ParsedRaceId(
+        kind="project",
+        year=meeting.year,
+        venue_code=venue_code,
+        venue=VENUE_CODES[venue_code],
+        kai=None,
+        day_number=None,
+        race_number=race_number,
+        race_date=meeting,
+    )
+
+
+def project_parts_on_date(race_id: str, raced: date) -> tuple[str, int] | None:
+    """開催日が分かっているとき、プロジェクト形式なら ``(場コード, R)``。"""
+    parsed = parse_project_race_id(race_id)
+    if parsed is None or parsed.race_date != raced:
+        return None
+    if parsed.venue_code is None or parsed.race_number is None:
+        return None
+    return parsed.venue_code, parsed.race_number
+
+
 def jra_race_id(meeting: date, venue_code: str | None, race_number: int | None) -> str | None:
     """Project id from a list row. A missing venue code or race number stays null."""
     if venue_code not in VENUE_CODES or race_number is None or not 1 <= race_number <= 12:

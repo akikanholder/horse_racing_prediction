@@ -348,6 +348,8 @@ ResultSource = Literal[
     "netkeiba_js",
     "nar_html",
     "nar_js",
+    "datalab",
+    "post_d",
 ]
 _NON_FINISH = frozenset({"scratched", "excluded", "did_not_finish", "disqualified"})
 

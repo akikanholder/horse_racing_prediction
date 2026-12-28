@@ -290,11 +290,20 @@ class RaceService:
         expect_date: date | None = None,
         expect_venue: str | None = None,
         circuit: str | None = None,
+        as_of: date | None = None,
     ) -> SettledRaceResult:
         """Settled finish order and payouts for one race."""
         with self._using(fetch_mode):
             if _nar_request(race_id, circuit):
                 return _unsupported_nar_result(race_id)
+            local = self._local_settled(race_id, as_of=as_of)
+            if local is not None:
+                settled = self._annotate_race_id(
+                    local, race_id, expect_date=expect_date, expect_venue=expect_venue
+                )
+                if local.source == "datalab" or not local.results:
+                    return settled
+                return self._record_settled(settled)
             settled = self._settled_race_result(
                 race_id,
                 wait_complete=wait_complete,
@@ -373,6 +382,7 @@ class RaceService:
         delay_seconds: float = 1.5,
         resume_from: str | None = None,
         fetch_mode: str | None = None,
+        as_of: date | None = None,
     ) -> HistoricalBatch:
         """Past flat races for an EV backtest.
 
@@ -384,7 +394,13 @@ class RaceService:
         if race_id and (note := jra_only_command_block(race_id)):
             return _nar_history_block(note)
         mode = fetch_mode if fetch_mode in {"html", "headless", "auto"} else self.fetch_mode
-        with HistoricalService(delay_seconds=delay_seconds, fetch_mode=mode) as service:
+        with HistoricalService(
+            delay_seconds=delay_seconds,
+            fetch_mode=mode,
+            snapshot_path=self.snapshot_path,
+            post_d_path=self.post_d_path,
+            as_of=as_of,
+        ) as service:
             return service.get(
                 race_id=race_id,
                 on_date=on_date,
@@ -657,6 +673,32 @@ class RaceService:
         except DatalabUnavailable as exc:
             self._datalab_reason = exc.reason
             return None
+
+    def _local_settled(self, race_id: str, *, as_of: date | None = None) -> SettledRaceResult | None:
+        """境界日以前はスナップショット、以後は蓄積。公式へは、ローカルに無いときだけ進む。"""
+        from backend.services.settled_lookup import lookup_settled_race
+
+        outcome = lookup_settled_race(
+            race_id,
+            snapshot_path=self.snapshot_path,
+            post_d_path=self.post_d_path,
+            as_of=as_of,
+            official=None,
+            fetch_missing=False,
+        )
+        if outcome.result is not None:
+            return outcome.result
+        if outcome.reason in {"snapshot race missing", "as_of lookahead blocked"}:
+            from backend.utils.date_utils import tokyo_now
+
+            stamp = tokyo_now()
+            return SettledRaceResult(
+                race_id=race_id,
+                fetched_at=stamp,
+                source=outcome.source,
+                warning=outcome.reason,
+            )
+        return None
 
     def _record_settled(self, settled: SettledRaceResult) -> SettledRaceResult:
         """確定結果を蓄積する。記録の失敗は warning にして、取得結果は返す。"""
