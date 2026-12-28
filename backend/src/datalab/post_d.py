@@ -304,6 +304,27 @@ class PostDStore:
             grouped.setdefault(str(item["ketto_toroku_bango"]), []).append(item)
         return grouped
 
+    def runs_between(
+        self,
+        *,
+        after: date,
+        before: date | None,
+    ) -> list[dict[str, object]]:
+        """``after`` より後、``before`` より前の確定走。産駒の増分が全頭を見る。"""
+        sql = "SELECT * FROM settled_runs WHERE race_date > ?"
+        params: list[object] = [after.isoformat()]
+        if before is not None:
+            sql += " AND race_date < ?"
+            params.append(before.isoformat())
+        sql += " ORDER BY race_date ASC, race_key ASC"
+        found: list[dict[str, object]] = []
+        for row in self._conn.execute(sql, params):
+            item = {column: row[column] for column in row.keys()}
+            if item.get("race_date"):
+                item["race_date"] = date.fromisoformat(str(item["race_date"]))
+            found.append(item)
+        return found
+
 
 def _winner_name(results: list[SettledFinisher]) -> str | None:
     winners = [row.horse_name for row in results if row.rank == 1 and row.horse_name]

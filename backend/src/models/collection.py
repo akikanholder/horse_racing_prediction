@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from backend.datalab.status import DatalabStatus
 from backend.models.horse import HorseBasicInfo
+from backend.models.progeny_going import ProgenyGoingStat
 from backend.models.training import Training
 
 
@@ -33,6 +34,18 @@ class CollectedHorse(BaseModel):
     horse_name: str
     basic: HorseBasicInfo | None = None
     training: Training | None = None
+    sire_going: list[ProgenyGoingStat] = Field(
+        default_factory=list,
+        description="父産駒の道悪成績。繁殖登録番号キー。取れないときは空",
+    )
+    damsire_going: list[ProgenyGoingStat] = Field(
+        default_factory=list,
+        description="母父産駒の道悪成績。繁殖登録番号キー。取れないときは空",
+    )
+    progeny_going_warning: str | None = Field(
+        None,
+        description="産駒道悪が欠ける理由。sire_going_empty / sire_going_lookahead / sire_no_missing / datalab_unavailable",
+    )
 
 
 class CollectedRace(BaseModel):
@@ -46,8 +59,12 @@ class DataFreshness(BaseModel):
 
     workouts_slop_as_of: date | None = Field(None, description="坂路の最終調教日。後は netkeiba")
     workouts_wood_as_of: date | None = Field(None, description="ウッドの最終調教日。後は netkeiba")
-    entries_as_of: date | None = Field(None, description="出走（出馬表段階を含む）の最終日。後は JRA公式")
-    results_as_of: date | None = Field(None, description="確定結果（data_kubun=7）の最終日。後は JRA公式")
+    entries_as_of: date | None = Field(
+        None, description="出走（出馬表段階を含む）の最終日。後は JRA公式"
+    )
+    results_as_of: date | None = Field(
+        None, description="確定結果（data_kubun=7）の最終日。後は JRA公式"
+    )
 
 
 class CollectionReport(BaseModel):
