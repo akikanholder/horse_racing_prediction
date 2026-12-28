@@ -25,7 +25,7 @@ from backend.datalab.results import (
 from backend.datalab.snapshot import DatalabReader, DatalabUnavailable, open_snapshot
 from backend.models.race import SettledRaceResult
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, raise_if_gate
-from backend.scrapers.race_ids import parse_race_id
+from backend.scrapers.race_ids import parse_project_race_id, parse_race_id
 from backend.utils.date_utils import tokyo_now
 
 SOURCE_POST_D = "post_d"
@@ -186,6 +186,9 @@ def _open_post(path: str | None) -> PostDStore | None:
 def _resolve_date(
     race_id: str, reader: DatalabReader | None, post: PostDStore | None
 ) -> date | None:
+    project = parse_project_race_id(race_id)
+    if project is not None and project.race_date is not None:
+        return project.race_date
     known = race_date_from_id(race_id)
     if known is not None:
         return known
@@ -228,10 +231,11 @@ def _from_post(post: PostDStore | None, race_id: str, raced: date | None) -> Set
     if post is None:
         return None
     parsed = parse_race_id(race_id)
-    key = race_id if len(race_id) == 12 and race_id.isdigit() else None
-    if parsed.kind == "project":
+    project = parse_project_race_id(race_id)
+    key = race_id[:12] if project is not None else None
+    if key is None and parsed.kind == "project":
         key = race_key(parsed.race_date, parsed.venue_code, parsed.race_number)
-    elif raced is not None:
+    elif key is None and raced is not None:
         key = race_key(raced, parsed.venue_code, parsed.race_number)
     if key is not None:
         found = post.settled_for(key)

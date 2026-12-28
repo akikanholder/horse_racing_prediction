@@ -436,3 +436,105 @@ def test_as_of_blocks_lookahead_and_missing_snapshot_continues(tmp_path: Path, m
     assert raw["going"] == "良"
     heavy = convert_raw_run({"bataiju": "999"})
     assert heavy["body_weight"] is None
+
+
+def test_ambiguous_project_id_before_boundary_does_not_call_official(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
+    snap = tmp_path / "snap.sqlite"
+    _snapshot(snap)
+    official = _Official()
+    missing = lookup_settled_race(
+        "202601040502",
+        snapshot_path=str(snap),
+        post_d_path=str(tmp_path / "post.sqlite"),
+        official=official,
+    )
+    assert missing.http_calls == 0
+    assert official.calls == []
+    assert missing.source == "datalab"
+    assert missing.reason == "snapshot race missing"
+    assert missing.results_as_of == BOUNDARY
+
+
+def test_ambiguous_project_id_hits_post_d_without_key_shift(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
+    snap = tmp_path / "snap.sqlite"
+    post_path = tmp_path / "post.sqlite"
+    _snapshot(snap)
+    conn = sqlite3.connect(snap)
+    try:
+        conn.execute("UPDATE meta SET value = '2026-01-31' WHERE key = 'results_as_of'")
+        conn.execute("UPDATE meta SET value = '2026-01-31' WHERE key = 'db_as_of'")
+        conn.commit()
+    finally:
+        conn.close()
+    stored = SettledRaceResult(
+        race_id="202602010501",
+        race_name="蓄積",
+        race_date=date(2026, 2, 1),
+        venue="東京",
+        entry_count=1,
+        fetched_at=datetime(2026, 2, 1, 16, 0, tzinfo=UTC),
+        complete=True,
+        result_phase="confirmed",
+        source="jra_html",
+        results=[
+            SettledFinisher(
+                rank=1,
+                status="finished",
+                horse_number=1,
+                horse_name="蓄積馬",
+                horse_id=H_MANY,
+            )
+        ],
+    )
+    store = PostDStore(post_path)
+    try:
+        assert store.record_settled(stored, None).recorded is True
+        assert store.has_race("202602010501") is True
+        assert store.has_race("202602010201") is False
+    finally:
+        store.close()
+    official = _Official()
+    hit = lookup_settled_race(
+        "202602010501",
+        snapshot_path=str(snap),
+        post_d_path=str(post_path),
+        official=official,
+    )
+    assert hit.source == "post_d"
+    assert hit.http_calls == 0
+    assert official.calls == []
+    assert hit.result is not None
+    assert hit.result.race_id == "202602010501"
+    assert hit.result.race_date == date(2026, 2, 1)
+
+
+def test_backfill_does_not_mark_empty_list_complete(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HRP_STATE_DIR", str(tmp_path / "state"))
+    snap = tmp_path / "snap.sqlite"
+    post_path = tmp_path / "post.sqlite"
+    _snapshot(snap)
+
+    class _Empty(_Official):
+        def list_races(self, meeting: date):
+            self.listed.append(meeting)
+            self.calls.append(f"list:{meeting.isoformat()}")
+            return []
+
+    official = _Empty()
+    report = backfill_settled_results(
+        until=date(2026, 12, 14),
+        max_days=1,
+        snapshot_path=str(snap),
+        post_d_path=str(post_path),
+        official=official,
+        meeting_days=[date(2026, 12, 14)],
+    )
+    assert report.fetched_days == []
+    assert report.remaining_days == [date(2026, 12, 14)]
+    store = PostDStore(post_path)
+    try:
+        assert store.day_complete(date(2026, 12, 14)) is False
+    finally:
+        store.close()

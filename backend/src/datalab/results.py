@@ -39,7 +39,7 @@ from backend.datalab.ids import (
 )
 from backend.datalab.snapshot import DatalabReader
 from backend.models.race import RacePayout, SettledFinisher, SettledRaceResult
-from backend.scrapers.race_ids import parse_race_id
+from backend.scrapers.race_ids import parse_project_race_id, parse_race_id
 from backend.utils.date_utils import tokyo_now
 
 SOURCE_SNAPSHOT = "datalab"
@@ -203,7 +203,13 @@ def horse_names(reader: DatalabReader) -> dict[str, str]:
 
 
 def race_date_from_id(race_id: str) -> date | None:
-    """プロジェクト形式の開催日。netkeiba 形式は日付を持たない。"""
+    """プロジェクト形式の開催日。netkeiba 形式は日付を持たない。
+
+    月が 01〜10・日が 01〜06 でも、妥当な ``YYYYMMDD`` ならプロジェクト形式として読む。
+    """
+    project = parse_project_race_id(race_id)
+    if project is not None:
+        return project.race_date
     parsed = parse_race_id(race_id)
     return parsed.race_date
 
@@ -378,6 +384,13 @@ def _race_from_runs(code: str, runs: list[dict[str, object]]) -> SnapshotRace | 
 def _id_matches(race: SnapshotRace, race_id: str) -> bool:
     if race_id in {race.race_id, race.race_key, race.race_code}:
         return True
+    project = parse_project_race_id(race_id)
+    if project is not None:
+        return (
+            project.race_date == race.race_date
+            and project.venue_code == race.venue_code
+            and project.race_number == race.race_no
+        )
     parsed = parse_race_id(race_id)
     if parsed.kind == "project":
         return (

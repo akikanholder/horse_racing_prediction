@@ -14,7 +14,12 @@ from backend.datalab.codes import ijo_label
 from backend.datalab.ids import normalize_registration, race_code_from_parts, race_key
 from backend.datalab.snapshot_schema import RUN_COLUMNS
 from backend.models.race import Race, RacePayout, SettledFinisher, SettledRaceResult
-from backend.scrapers.race_ids import parse_race_id
+from backend.scrapers.race_ids import (
+    VENUE_BY_NAME,
+    parse_project_race_id,
+    parse_race_id,
+    project_parts_on_date,
+)
 from backend.utils.date_utils import tokyo_now
 from backend.utils.host_policy import state_dir
 
@@ -211,15 +216,29 @@ class PostDStore:
         if settled.result_phase != "confirmed" or not settled.complete:
             return RecordOutcome(False)
         parsed = parse_race_id(settled.race_id)
+        project = parse_project_race_id(settled.race_id)
         raced = (
-            settled.race_date or (race.race_date if race is not None else None) or parsed.race_date
+            settled.race_date
+            or (race.race_date if race is not None else None)
+            or (project.race_date if project is not None else None)
+            or parsed.race_date
         )
         venue_code = None
-        if race is not None and race.venue_code:
+        race_no = race.race_number if race is not None else None
+        if raced is not None:
+            parts = project_parts_on_date(settled.race_id, raced)
+            if parts is not None:
+                venue_code, race_no = parts
+        if venue_code is None and race is not None and race.venue_code:
             venue_code = race.venue_code
-        elif parsed.venue_code:
+        if venue_code is None and settled.venue:
+            venue_code = VENUE_BY_NAME.get(settled.venue)
+        if venue_code is None and project is not None:
+            venue_code = project.venue_code
+        if venue_code is None and parsed.venue_code:
             venue_code = parsed.venue_code
-        race_no = race.race_number if race is not None else parsed.race_number
+        if race_no is None and project is not None:
+            race_no = project.race_number
         if race_no is None:
             race_no = parsed.race_number
         key = race_key(raced, venue_code, race_no)

@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from backend.datalab.post_d import PostDStore
 from backend.datalab.snapshot import DatalabUnavailable, open_snapshot
 from backend.scrapers.jra_gate import GATE_EXCEPTIONS, raise_if_gate
-from backend.scrapers.race_ids import parse_race_id
+from backend.scrapers.race_ids import parse_project_race_id, parse_race_id
 from backend.services.settled_lookup import OfficialResults
 from backend.utils.date_utils import tokyo_now
 
@@ -97,8 +97,8 @@ def _fill_day(
     race_ids = [_race_id(item) for item in listed]
     race_ids = [item for item in race_ids if item]
     if not race_ids:
-        post.mark_day_complete(day, fetched_at=tokyo_now().isoformat())
-        report.fetched_days.append(day)
+        report.warning = f"no races listed for {day.isoformat()}"
+        report.remaining_days = [day, *report.remaining_days]
         return
     complete = True
     for race_id in race_ids:
@@ -155,8 +155,11 @@ def _race_id(item: object) -> str | None:
 
 
 def _store_key(race_id: str, day: date) -> str | None:
-    parsed = parse_race_id(race_id)
     from backend.datalab.ids import race_key
 
+    project = parse_project_race_id(race_id)
+    if project is not None:
+        return race_key(project.race_date or day, project.venue_code, project.race_number)
+    parsed = parse_race_id(race_id)
     raced = parsed.race_date or day
     return race_key(raced, parsed.venue_code, parsed.race_number)
